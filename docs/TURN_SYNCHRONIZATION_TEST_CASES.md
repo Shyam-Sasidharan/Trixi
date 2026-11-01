@@ -429,3 +429,4 @@ class PlayerAvatarArea extends StatelessWidget {
 | **Consistent View Across 4 Devices** | When Seat 2 plays, all 4 players see Seat 2 highlighted at their respective perspective angles. | `[ ]` PASS |
 | **Reconnection State Preservation** | Reconnecting player immediately sees the current turn halo and remaining countdown without refresh. | `[ ]` PASS |
 | **No Lag Packet Reversion** | Late packets from older turns do not revert the turn indicator backward. | `[ ]` PASS |
+
