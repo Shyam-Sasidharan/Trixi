@@ -6,10 +6,12 @@ import { RoomTimerService } from './services/room-timer.service.js';
 import { PrismaModule } from '../prisma/prisma.module.js';
 import { BotModule } from '../bot/bot.module.js';
 import { MatchmakingModule } from '../matchmaking/matchmaking.module.js';
+import { RedisModule } from '../common/redis/redis.module.js';
 
 @Module({
   imports: [
     PrismaModule,
+    RedisModule,
     JwtModule.register({ secret: process.env.JWT_SECRET || 'trix-secret-key-change-in-production' }),
     forwardRef(() => BotModule),
     forwardRef(() => MatchmakingModule),

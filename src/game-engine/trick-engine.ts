@@ -2,6 +2,7 @@ import { Card, RANK_POWERS, Suit } from './types/card.types.js';
 import { ContractType, GameMode, KingdomType } from './types/contract.types.js';
 import { CollectedTrick, Trick } from './types/engine.types.js';
 import { DoublingManager } from './doubling.js';
+import { ScoringEngine } from './scoring-engine.js';
 
 export class TrickEngine {
   /**
@@ -119,23 +120,7 @@ export class TrickEngine {
     isSweep: boolean;
     sweeperSeat?: number;
   } {
-    const diamondCounts: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0 };
-
-    for (const { seat, trick } of collectedTricks) {
-      for (const { card } of trick.cards) {
-        if (card.suit === 'DIAMONDS') {
-          diamondCounts[seat] = (diamondCounts[seat] || 0) + 1;
-        }
-      }
-    }
-
-    for (let seat = 0; seat < 4; seat++) {
-      if (diamondCounts[seat] === 13) {
-        return { isSweep: true, sweeperSeat: seat };
-      }
-    }
-
-    return { isSweep: false };
+    return ScoringEngine.check13DiamondSweep(collectedTricks);
   }
 
   /**
@@ -151,87 +136,11 @@ export class TrickEngine {
     isSweepRollback: boolean;
     sweeperSeat?: number;
   } {
-    const sweep = this.check13DiamondSweep(collectedTricks);
-
-    const hasQueens = activeContracts.includes('QUEENS');
-    const hasKingOfHearts = activeContracts.includes('KING_OF_HEARTS');
-    const hasDiamonds = activeContracts.includes('DIAMONDS');
-    const hasHands = activeContracts.includes('HANDS');
-
-    const allFourNegatives = hasQueens && hasKingOfHearts && hasDiamonds && hasHands;
-
-    // Handle 13-Diamond sweep rule:
-    if (sweep.isSweep && hasDiamonds) {
-      if (kingdomType === 'CRAZY_COMPLEX' || allFourNegatives) {
-        // In Crazy Complex or all 4 negatives: Cancel ALL contract scores for this deal!
-        return {
-          scores: { 0: 0, 1: 0, 2: 0, 3: 0 },
-          isSweepRollback: true,
-          sweeperSeat: sweep.sweeperSeat,
-        };
-      }
-    }
-
-    const scores: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0 };
-
-    for (const { seat: collectorSeat, trick } of collectedTricks) {
-      const trickLeadSeat = trick.cards[0].seat;
-
-      // Hands contract: -15 per trick collected
-      if (hasHands) {
-        scores[collectorSeat] -= 15;
-      }
-
-      for (const { card } of trick.cards) {
-        // Diamonds contract: -10 each (unless cancelled by single diamond sweep in Free Mercy)
-        if (hasDiamonds && card.suit === 'DIAMONDS') {
-          if (!sweep.isSweep) {
-            scores[collectorSeat] -= 10;
-          }
-        }
-
-        // Queens contract: -25 each (or doubled)
-        if (hasQueens && card.rank === 'Q') {
-          if (card.isDoubled && card.doubledBySeat !== undefined) {
-            const doublingPoints = DoublingManager.resolveDoubledCard(
-              card,
-              card.doubledBySeat,
-              collectorSeat,
-              trickLeadSeat,
-              gameMode,
-            );
-            for (let s = 0; s < 4; s++) {
-              scores[s] += doublingPoints[s];
-            }
-          } else {
-            scores[collectorSeat] -= 25;
-          }
-        }
-
-        // King of Hearts contract: -75 (or doubled)
-        if (hasKingOfHearts && card.suit === 'HEARTS' && card.rank === 'K') {
-          if (card.isDoubled && card.doubledBySeat !== undefined) {
-            const doublingPoints = DoublingManager.resolveDoubledCard(
-              card,
-              card.doubledBySeat,
-              collectorSeat,
-              trickLeadSeat,
-              gameMode,
-            );
-            for (let s = 0; s < 4; s++) {
-              scores[s] += doublingPoints[s];
-            }
-          } else {
-            scores[collectorSeat] -= 75;
-          }
-        }
-      }
-    }
-
-    return {
-      scores,
-      isSweepRollback: sweep.isSweep,
-      sweeperSeat: sweep.sweeperSeat,
-    };
+    return ScoringEngine.calculateNegativeScores(
+      collectedTricks,
+      activeContracts,
+      gameMode,
+      kingdomType,
+    );
   }
 }

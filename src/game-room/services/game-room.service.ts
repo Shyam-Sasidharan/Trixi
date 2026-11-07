@@ -4,6 +4,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -17,6 +18,8 @@ import {
 } from '../../game-engine/types/contract.types.js';
 import { TrickEngine } from '../../game-engine/trick-engine.js';
 import { TrixContract } from '../../game-engine/contracts/trix.contract.js';
+import { ScoringEngine } from '../../game-engine/scoring-engine.js';
+import { RedisService } from '../../common/redis/redis.service.js';
 
 export interface ActivePlayer {
   seat: number;
@@ -84,7 +87,10 @@ export class GameRoomService {
   private onMatchStartedCallbacks: ((room: ActiveGameRoom) => void)[] = [];
   private onKingdomSelectionCallbacks: ((room: ActiveGameRoom, ownerSeat: number) => void)[] = [];
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly redisService?: RedisService,
+  ) {}
 
   public onRoomCreated(cb: (room: ActiveGameRoom) => void): void {
     this.onRoomCreatedCallbacks.push(cb);
@@ -624,6 +630,7 @@ export class GameRoomService {
 
     // Determine highest score as winning score
     const scores = state.scores;
+    const rankings = ScoringEngine.computeRankings(scores);
     let maxScore = -Infinity;
     for (let s = 0; s < 4; s++) {
       if (scores[s] > maxScore) {
@@ -644,6 +651,7 @@ export class GameRoomService {
               create: room.players.map((p, idx) => ({
                 seatIndex: idx,
                 finalScore: scores[idx] ?? 0,
+                rank: rankings.find((r) => r.seat === idx)?.rank,
                 isWinner: scores[idx] === maxScore,
                 userId: p?.userId ?? '00000000-0000-0000-0000-000000000000',
               })),
@@ -673,6 +681,7 @@ export class GameRoomService {
                     losses: !isWin ? { increment: 1 } : undefined,
                     soloWins: isWin && room.gameMode === 'SOLO' ? { increment: 1 } : undefined,
                     teamWins: isWin && room.gameMode === 'TEAM' ? { increment: 1 } : undefined,
+                    totalScore: { increment: scores[s] ?? 0 },
                   },
                 },
               },
@@ -682,6 +691,10 @@ export class GameRoomService {
           }
         }
         this.logger.log(`Match persisted successfully: ${match.id}`);
+
+        if (this.redisService) {
+          await this.redisService.del('leaderboard:global').catch(() => {});
+        }
       }
     } catch (err: any) {
       this.logger.error(`Failed to save match history: ${err.message}`, err.stack);

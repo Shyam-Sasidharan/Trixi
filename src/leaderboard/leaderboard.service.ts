@@ -16,6 +16,7 @@ export interface LeaderboardEntry {
   losses: number;
   soloWins: number;
   teamWins: number;
+  totalScore: number;
   winRate: number; // percentage (0 - 100)
   totalQueensCaptured: number;
   totalHeartsCaptured: number;
@@ -26,7 +27,7 @@ export interface LeaderboardEntry {
 export class LeaderboardService {
   private readonly logger = new Logger(LeaderboardService.name);
   private readonly CACHE_KEY = 'leaderboard:global';
-  private readonly CACHE_TTL_SECONDS = 180; // 3-minute cache
+  private readonly CACHE_TTL_SECONDS = 60; // 60-second cache
 
   constructor(
     private readonly prisma: PrismaService,
@@ -34,8 +35,8 @@ export class LeaderboardService {
   ) {}
 
   /**
-   * Retrieves top 100 players ordered by wins, win-rate, and level.
-   * Utilizes Redis caching with a 3-minute TTL.
+   * Retrieves top 100 players ordered by wins, totalScore, win-rate, and level.
+   * Utilizes Redis caching with a 60-second TTL.
    */
   public async getGlobalLeaderboard(limit = 100): Promise<LeaderboardEntry[]> {
     // 1. Check Redis cache
@@ -56,6 +57,7 @@ export class LeaderboardService {
       },
       orderBy: [
         { stats: { wins: 'desc' } },
+        { stats: { totalScore: 'desc' } },
         { xp: 'desc' },
         { level: 'desc' },
       ],
@@ -80,6 +82,7 @@ export class LeaderboardService {
         losses: u.stats?.losses || 0,
         soloWins: u.stats?.soloWins || 0,
         teamWins: u.stats?.teamWins || 0,
+        totalScore: u.stats?.totalScore || 0,
         winRate,
         totalQueensCaptured: u.stats?.totalQueensCaptured || 0,
         totalHeartsCaptured: u.stats?.totalHeartsCaptured || 0,
@@ -87,7 +90,7 @@ export class LeaderboardService {
       };
     });
 
-    // 3. Populate Redis cache with 3-minute TTL
+    // 3. Populate Redis cache with 60-second TTL
     try {
       await this.redisService.set(
         this.CACHE_KEY,

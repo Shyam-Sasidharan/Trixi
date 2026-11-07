@@ -820,6 +820,14 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
           stateVersion: room.stateVersion,
           roomSequence: ++room.roomSequence,
         });
+        this.server.to(room.roomId).emit('contract_called_off', {
+          roomId: room.roomId,
+          reason: callOff.reason,
+          affectedSeat: callOff.affectedSeat,
+          turnId: room.turnId,
+          stateVersion: room.stateVersion,
+          roomSequence: ++room.roomSequence,
+        });
         this.broadcastMaskedState(room.roomId);
         return { success: true, isCalledOff: true, reason: callOff.reason };
       }
@@ -900,14 +908,23 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
   @SubscribeMessage('declare_double')
   handleDeclareDouble(
     @ConnectedSocket() client: Socket,
-    @MessageBody() data: { roomId: string; card: Card; actionId?: string },
+    @MessageBody() data: { roomId: string; card?: Card; cardId?: string; actionId?: string },
   ) {
     const mapping = this.gameRoomService.findRoomBySocketId(client.id);
     if (!mapping || mapping.room.roomId !== data?.roomId) {
       return { success: false, code: 'UNAUTHORIZED_ROOM', message: 'Unauthorized room or seat' };
     }
 
-    return this.executeDeclareDouble(data.roomId, mapping.seat, data.card, data.actionId);
+    let card = data.card;
+    if (!card && data.cardId && mapping.room.engine) {
+      const hand = mapping.room.engine.getState().hands[mapping.seat] || [];
+      card = hand.find((c) => c.id === data.cardId || `${c.suit}_${c.rank}` === data.cardId);
+    }
+    if (!card) {
+      return { success: false, message: 'Card not specified or not in hand' };
+    }
+
+    return this.executeDeclareDouble(data.roomId, mapping.seat, card, data.actionId);
   }
 
   public executeDeclareDouble(roomId: string, seat: number, card: Card, actionId?: string) {
@@ -942,10 +959,12 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
         room.processedActionIds.set(actionId, { card });
       }
 
+      const cardId = card.id || `${card.suit}_${card.rank}`;
       this.server.to(room.roomId).emit('card_doubled', {
         roomId: room.roomId,
         seat,
         card,
+        cardId,
         turnId: room.turnId,
         stateVersion: room.stateVersion,
         roomSequence: ++room.roomSequence,
@@ -1244,6 +1263,26 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
             seat,
             card,
             phase: 'TRIX_PLAY',
+            turnId: room.turnId,
+            stateVersion: room.stateVersion,
+            roomSequence: ++room.roomSequence,
+          });
+        }
+
+        const remainingCards = room.engine.getState().hands[seat].length;
+        if (remainingCards === 1) {
+          this.server.to(room.roomId).emit('one_card_alert', {
+            roomId: room.roomId,
+            seat,
+            remainingCards: 1,
+            turnId: room.turnId,
+            stateVersion: room.stateVersion,
+            roomSequence: ++room.roomSequence,
+          });
+          this.server.to(room.roomId).emit('one_card_announcement', {
+            roomId: room.roomId,
+            seat,
+            remainingCards: 1,
             turnId: room.turnId,
             stateVersion: room.stateVersion,
             roomSequence: ++room.roomSequence,

@@ -78,6 +78,7 @@ model UserStats {
   losses              Int      @default(0)
   soloWins            Int      @default(0)
   teamWins            Int      @default(0)
+  totalScore          Int      @default(0)
   totalQueensCaptured Int      @default(0)
   totalHeartsCaptured Int      @default(0)
   trixFirstPlaceCount Int      @default(0)
@@ -117,6 +118,7 @@ model MatchParticipant {
   userId     String       @db.Uuid
   seatIndex  Int
   finalScore Int
+  rank       Int?
   isWinner   Boolean      @default(false)
 
   match      MatchHistory @relation(fields: [matchId], references: [id], onDelete: Cascade)

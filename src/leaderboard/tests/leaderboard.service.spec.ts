@@ -85,11 +85,11 @@ describe('LeaderboardService', () => {
     expect(leaderboard[1].displayName).toBe('RunnerUp');
     expect(leaderboard[1].winRate).toBe(60.0);
 
-    // Verify Redis set was called with 180s TTL
+    // Verify Redis set was called with 60s TTL
     expect(mockRedis.set).toHaveBeenCalledWith(
       'leaderboard:global',
       expect.any(String),
-      180,
+      60,
     );
   });
 
