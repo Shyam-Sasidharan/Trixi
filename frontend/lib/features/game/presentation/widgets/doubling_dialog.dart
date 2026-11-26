@@ -203,3 +203,4 @@ class _DoublingDialogState extends State<DoublingDialog> {
     );
   }
 }
+

@@ -216,3 +216,4 @@ class PlayerAreaWidget extends StatelessWidget {
     }
   }
 }
+

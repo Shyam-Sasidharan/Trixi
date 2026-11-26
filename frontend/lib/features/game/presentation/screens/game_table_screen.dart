@@ -276,3 +276,4 @@ class _GameTableScreenState extends State<GameTableScreen> {
     );
   }
 }
+

@@ -178,3 +178,4 @@ class LeaderboardScreen extends StatelessWidget {
     );
   }
 }
+
