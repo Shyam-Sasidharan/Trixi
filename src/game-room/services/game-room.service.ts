@@ -586,6 +586,65 @@ export class GameRoomService {
   }
 
   /**
+   * Returns true if in TRIX_PLAY, at least one human is seated, and all seated humans have emptied their hands.
+   */
+  public areAllHumansFinishedTrix(room: ActiveGameRoom): boolean {
+    if (!room.engine) return false;
+    const state = room.engine.getState();
+    if (state.currentPhase !== 'TRIX_PLAY') return false;
+    const seatedHumans = room.players.filter((p): p is ActivePlayer => p !== null && !p.isBot);
+    if (seatedHumans.length === 0) return false;
+    return seatedHumans.every((p) => (state.hands[p.seat]?.length ?? 0) === 0);
+  }
+
+  /**
+   * Fallback synchronous Trix bot resolution if BotActionService is unavailable.
+   */
+  public fastForwardTrixFallback(roomId: string): {
+    finishedOrder: number[];
+    isContractOver: boolean;
+    scores?: Record<number, number>;
+  } | null {
+    const room = this.getRoom(roomId);
+    if (!room || !room.engine) return null;
+
+    let lastResult: {
+      finishedOrder: number[];
+      isContractOver: boolean;
+      scores?: Record<number, number>;
+    } = {
+      finishedOrder: [...room.engine.getState().trixFinishingOrder],
+      isContractOver: false,
+    };
+
+    let guard = 0;
+    while (guard < 200) {
+      guard++;
+      const state = room.engine.getState();
+      if (state.currentPhase !== 'TRIX_PLAY') break;
+
+      const turnSeat = state.currentTurnSeat;
+      const card = this.getFallbackCardToPlay(room, turnSeat);
+      if (card) {
+        lastResult = this.playCard(roomId, turnSeat, card) as {
+          finishedOrder: number[];
+          isContractOver: boolean;
+          scores?: Record<number, number>;
+        };
+        room.stateVersion++;
+        room.turnId++;
+        if (lastResult.isContractOver) break;
+      } else {
+        this.passTrix(roomId, turnSeat);
+        room.stateVersion++;
+        room.turnId++;
+      }
+    }
+
+    return lastResult;
+  }
+
+  /**
    * Fallback bot auto-play: selects the lowest legal card for a turn timeout or disconnected bot.
    */
   public getFallbackCardToPlay(room: ActiveGameRoom, seat: number): Card | null {

@@ -161,7 +161,7 @@ describe('TrickEngine', () => {
       expect(result.valid).toBe(true);
     });
 
-    it('should forbid leading Hearts in King of Hearts contract before broken unless only hearts held', () => {
+    it('should allow leading Hearts on Trick 1 under King of Hearts even if unbroken and holding other suits', () => {
       const hand: Card[] = [
         makeCard('HEARTS', 8, 8),
         makeCard('CLUBS', 5, 5),
@@ -178,8 +178,27 @@ describe('TrickEngine', () => {
         'FREE_MERCY',
       );
 
-      expect(result.valid).toBe(false);
-      expect(result.reason).toContain('Cannot lead Hearts until broken');
+      expect(result.valid).toBe(true);
+    });
+
+    it('should allow leading Hearts on Trick 1 under Crazy Complex even if unbroken and holding other suits', () => {
+      const hand: Card[] = [
+        makeCard('HEARTS', 'A', 14),
+        makeCard('SPADES', 3, 3),
+      ];
+      const emptyTrick: Trick = { leadSuit: null, cards: [] };
+      const brokenSuits = new Set<Suit>();
+
+      const result = TrickEngine.validatePlay(
+        hand,
+        makeCard('HEARTS', 'A', 14),
+        emptyTrick,
+        brokenSuits,
+        ['QUEENS', 'KING_OF_HEARTS', 'DIAMONDS', 'HANDS'],
+        'CRAZY_COMPLEX',
+      );
+
+      expect(result.valid).toBe(true);
     });
   });
 

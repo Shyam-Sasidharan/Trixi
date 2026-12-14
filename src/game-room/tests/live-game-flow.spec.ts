@@ -108,6 +108,107 @@ describe('Live 4-Kingdom Flow Simulation', () => {
     expect(kingdom.consumedContracts).toContain('QUEENS');
   });
 
+  it('should terminate KING_OF_HEARTS solo contract immediately on the exact trick where K♥ is captured', () => {
+    const engine = new TrixEngine('SOLO', 'FREE_MERCY');
+    const state = engine.getState() as any;
+
+    // Set deterministic hands where Seat 0 leads 2♥ and Seat 2 plays K♥ (captured by Seat 3 with A♥)
+    // Set deterministic hands where Seat 2 holds K♥ + 4♥ + 4♣ (no call-off since 2 hearts non-Ace)
+    // Wait: Seat 2 must NOT trigger K♥ solitary call-off when selectContracts runs!
+    const state2 = engine.getState() as any;
+    state2.hands[2] = [
+      { id: 'HEARTS_K', suit: 'HEARTS', rank: 'K', power: 13 },
+      { id: 'HEARTS_4', suit: 'HEARTS', rank: 4, power: 4 },
+      { id: 'CLUBS_4', suit: 'CLUBS', rank: 4, power: 4 },
+    ];
+    expect(engine.checkCallOffs().isCalledOff).toBe(false);
+    state.hands = {
+      0: [
+        { id: 'HEARTS_2', suit: 'HEARTS', rank: 2, power: 2 },
+        { id: 'CLUBS_2', suit: 'CLUBS', rank: 2, power: 2 },
+      ],
+      1: [
+        { id: 'HEARTS_5', suit: 'HEARTS', rank: 5, power: 5 },
+        { id: 'CLUBS_5', suit: 'CLUBS', rank: 5, power: 5 },
+      ],
+      2: [
+        { id: 'HEARTS_K', suit: 'HEARTS', rank: 'K', power: 13 },
+        { id: 'HEARTS_4', suit: 'HEARTS', rank: 4, power: 4 },
+        { id: 'CLUBS_4', suit: 'CLUBS', rank: 4, power: 4 },
+      ],
+      3: [
+        { id: 'HEARTS_A', suit: 'HEARTS', rank: 'A', power: 14 },
+        { id: 'CLUBS_A', suit: 'CLUBS', rank: 'A', power: 14 },
+      ],
+    };
+
+    engine.selectContracts(['KING_OF_HEARTS']);
+    engine.startTrickPlay();
+
+    // Play 4 cards in Trick 1 starting with ownerSeat
+    const turn0 = engine.getState().currentTurnSeat;
+    const card0 = engine.getState().hands[turn0].find((c) => c.suit === 'HEARTS')!;
+    engine.playTrickCard(turn0, card0);
+
+    const turn1 = engine.getState().currentTurnSeat;
+    const card1 = engine.getState().hands[turn1].find((c) => c.suit === 'HEARTS')!;
+    engine.playTrickCard(turn1, card1);
+
+    const turn2 = engine.getState().currentTurnSeat;
+    const card2 = engine.getState().hands[turn2].find((c) => c.suit === 'HEARTS')!;
+    engine.playTrickCard(turn2, card2);
+
+    const turn3 = engine.getState().currentTurnSeat;
+    const card3 = engine.getState().hands[turn3].find((c) => c.suit === 'HEARTS')!;
+    const evalRes = engine.playTrickCard(turn3, card3);
+    expect(evalRes.trickCompleted).toBe(true);
+
+    // Clear Trick 1 -> must immediately end contract after just 1 trick!
+    const advance = engine.clearTrickAndAdvance(evalRes.trickWinner!);
+    expect(advance.contractEnded).toBe(true);
+    expect(advance.scores?.[3]).toBe(-75);
+    expect(engine.getActiveKingdom().consumedContracts).toContain('KING_OF_HEARTS');
+    expect(engine.getState().currentPhase).toBe('KINGDOM_SELECTION');
+  });
+
+  it('should NOT end early when KING_OF_HEARTS is part of a multi-contract combo or Crazy Complex', () => {
+    const engine = new TrixEngine('SOLO', 'CRAZY_COMPLEX');
+    const state = engine.getState() as any;
+
+    state.hands = {
+      0: [
+        { id: 'HEARTS_2', suit: 'HEARTS', rank: 2, power: 2 },
+        { id: 'CLUBS_2', suit: 'CLUBS', rank: 2, power: 2 },
+      ],
+      1: [
+        { id: 'HEARTS_5', suit: 'HEARTS', rank: 5, power: 5 },
+        { id: 'CLUBS_5', suit: 'CLUBS', rank: 5, power: 5 },
+      ],
+      2: [
+        { id: 'HEARTS_K', suit: 'HEARTS', rank: 'K', power: 13 },
+        { id: 'HEARTS_4', suit: 'HEARTS', rank: 4, power: 4 },
+        { id: 'CLUBS_4', suit: 'CLUBS', rank: 4, power: 4 },
+      ],
+      3: [
+        { id: 'HEARTS_A', suit: 'HEARTS', rank: 'A', power: 14 },
+        { id: 'CLUBS_A', suit: 'CLUBS', rank: 'A', power: 14 },
+      ],
+    };
+
+    engine.selectContracts(['QUEENS', 'KING_OF_HEARTS', 'DIAMONDS', 'HANDS']);
+    engine.startTrickPlay();
+
+    for (let i = 0; i < 4; i++) {
+      const turn = engine.getState().currentTurnSeat;
+      const heartCard = engine.getState().hands[turn].find((c) => c.suit === 'HEARTS')!;
+      engine.playTrickCard(turn, heartCard);
+    }
+
+    const advance = engine.clearTrickAndAdvance(3);
+    expect(advance.contractEnded).toBe(false);
+    expect(engine.getState().currentPhase).toBe('TRICK_PLAY');
+  });
+
   it('should complete a full 4-kingdom game and reach GAME_OVER with rankings', () => {
     const engine = new TrixEngine('SOLO', 'FREE_MERCY');
 

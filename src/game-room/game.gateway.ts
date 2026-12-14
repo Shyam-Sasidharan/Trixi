@@ -366,6 +366,8 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
 
     this.server.to(roomId).emit('room_updated', {
       roomId,
+      gameMode: room.gameMode,
+      kingdomType: room.kingdomType,
       roomSequence: ++room.roomSequence,
       players: room.players
         .filter((p): p is ActivePlayer => p !== null)
@@ -1289,17 +1291,38 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
           });
         }
 
-        if (result.isContractOver) {
-          this.handleContractEnd(room, result.scores);
+        let contractOver = result.isContractOver;
+        let finalScores = result.scores;
+        let finalOrder = result.finishedOrder;
+
+        if (!contractOver && this.gameRoomService.areAllHumansFinishedTrix(room)) {
+          this.roomTimerService.stopTimer(room.roomId);
+          const botAction = this.getBotActionService();
+          const ffResult = botAction
+            ? botAction.fastForwardTrixBots(room.roomId)
+            : this.gameRoomService.fastForwardTrixFallback(room.roomId);
+          if (ffResult) {
+            contractOver = ffResult.isContractOver;
+            finalScores = ffResult.scores ?? finalScores;
+            finalOrder = ffResult.finishedOrder ?? finalOrder;
+          }
+        }
+
+        if (contractOver) {
+          this.handleContractEnd(room, finalScores, finalOrder);
+          // Release action lock before any final state emit
+          room.isProcessingAction = false;
+          if (room.engine.getState().currentPhase === 'GAME_OVER') {
+            this.broadcastMaskedState(room.roomId);
+          }
         } else {
           room.turnId++;
           this.startRoomTurnTimer(room);
+          // Release action lock before broadcasting state
+          room.isProcessingAction = false;
+          this.broadcastMaskedState(room.roomId);
         }
 
-        // Release action lock before broadcasting state
-        room.isProcessingAction = false;
-
-        this.broadcastMaskedState(room.roomId);
         return {
           success: true,
           card,
@@ -1307,7 +1330,12 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
           roomSequence: room.roomSequence,
           version: room.stateVersion,
           turnId: room.turnId,
-          result,
+          result: {
+            ...result,
+            isContractOver: contractOver,
+            scores: finalScores ?? result.scores,
+            finishedOrder: finalOrder ?? result.finishedOrder,
+          },
         };
       }
 
@@ -1587,7 +1615,11 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     }
   }
 
-  private handleContractEnd(room: ActiveGameRoom, roundScores?: Record<number, number>): void {
+  private handleContractEnd(
+    room: ActiveGameRoom,
+    roundScores?: Record<number, number>,
+    finishingOrder?: number[],
+  ): void {
     if (!room.engine) return;
     const state = room.engine.getState();
 
@@ -1595,6 +1627,11 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       roomId: room.roomId,
       roundScores,
       totalScores: state.scores,
+      ...(finishingOrder && finishingOrder.length > 0
+        ? { finishingOrder }
+        : state.trixFinishingOrder.length > 0
+          ? { finishingOrder: state.trixFinishingOrder }
+          : {}),
       nextPhase: state.currentPhase,
       turnId: room.turnId,
       stateVersion: room.stateVersion,

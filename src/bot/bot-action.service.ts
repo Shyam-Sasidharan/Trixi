@@ -574,6 +574,63 @@ export class BotActionService {
   }
 
   /**
+   * Synchronously resolves all remaining bot turns in TRIX_PLAY once all human players have finished.
+   */
+  public fastForwardTrixBots(roomId: string): {
+    finishedOrder: number[];
+    isContractOver: boolean;
+    scores?: Record<number, number>;
+  } | null {
+    const room = this.getRoom(roomId);
+    const roomService = this.getRoomService();
+    if (!room || !room.engine || !roomService) return null;
+
+    this.cancelPendingActions(roomId);
+
+    let lastResult: {
+      finishedOrder: number[];
+      isContractOver: boolean;
+      scores?: Record<number, number>;
+    } = {
+      finishedOrder: [...room.engine.getState().trixFinishingOrder],
+      isContractOver: false,
+    };
+
+    let guard = 0;
+    while (guard < 200) {
+      guard++;
+      const state = room.engine.getState();
+      if (state.currentPhase !== 'TRIX_PLAY') {
+        break;
+      }
+
+      const turnSeat = state.currentTurnSeat;
+      const hand = state.hands[turnSeat] || [];
+      const playable = TrixContract.getPlayableCards(hand, state.trixColumns);
+
+      if (playable.length > 0) {
+        const chosenCard = this.botBrainService.pickBestCard(hand, state, turnSeat);
+        lastResult = roomService.playCard(roomId, turnSeat, chosenCard) as {
+          finishedOrder: number[];
+          isContractOver: boolean;
+          scores?: Record<number, number>;
+        };
+        room.stateVersion++;
+        room.turnId++;
+        if (lastResult.isContractOver) {
+          break;
+        }
+      } else {
+        roomService.passTrix(roomId, turnSeat);
+        room.stateVersion++;
+        room.turnId++;
+      }
+    }
+
+    return lastResult;
+  }
+
+  /**
    * Cancels all pending actions for a room.
    */
   public cancelPendingActions(roomId: string): void {

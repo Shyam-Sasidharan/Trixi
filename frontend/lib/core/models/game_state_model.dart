@@ -15,14 +15,14 @@ class CardModel {
     this.doubledBySeat,
   });
 
-  factory CardModel.fromJson(Map<String, dynamic> json) {
+  factory CardModel.fromJson(Map<String, dynamic> json, {int? overrideDoubledBySeat}) {
     return CardModel(
       id: json['id'] as String? ?? '${json['suit']}_${json['rank']}',
       suit: json['suit'] as String? ?? 'HEARTS',
       rank: json['rank'],
       power: (json['power'] as num?)?.toInt() ?? 0,
       isDoubled: json['isDoubled'] as bool? ?? false,
-      doubledBySeat: (json['doubledBySeat'] as num?)?.toInt(),
+      doubledBySeat: overrideDoubledBySeat ?? (json['doubledBySeat'] as num?)?.toInt(),
     );
   }
 
@@ -105,7 +105,7 @@ class PlayerSeatModel {
       level: (json['level'] as num?)?.toInt() ?? 1,
       coins: (json['coins'] as num?)?.toInt() ?? 0,
       isConnected: json['isConnected'] as bool? ?? true,
-      cardCount: (json['cardCount'] as num?)?.toInt() ?? 13,
+      cardCount: ((json['cardCount'] ?? json['remainingCardCount']) as num?)?.toInt() ?? 13,
     );
   }
 }
@@ -120,6 +120,7 @@ class GameStateModel {
   final int? currentTurnSeat;
   final int mySeat;
   final List<String> activeContracts;
+  final List<String> consumedContracts;
   final List<CardModel> myHand;
   final Map<int, int> otherHandCounts;
   final List<CardModel> doubledCards;
@@ -142,6 +143,7 @@ class GameStateModel {
     this.currentTurnSeat,
     required this.mySeat,
     this.activeContracts = const [],
+    this.consumedContracts = const [],
     this.myHand = const [],
     this.otherHandCounts = const {},
     this.doubledCards = const [],
@@ -155,55 +157,159 @@ class GameStateModel {
     this.seats = const {},
   });
 
+  List<CardModel> doubledCardsForSeat(int seatIndex) {
+    return doubledCards.where((c) => c.doubledBySeat == seatIndex).toList();
+  }
+
+  GameStateModel copyWith({
+    String? currentPhase,
+    int? currentKingdomIndex,
+    int? kingdomOwnerSeat,
+    int? currentTurnSeat,
+    List<String>? activeContracts,
+    List<String>? consumedContracts,
+    List<CardModel>? myHand,
+    List<CardModel>? doubledCards,
+    List<PlayedCardModel>? currentTrickCards,
+    Map<String, TrixColumnModel>? trixColumns,
+    Map<int, int>? scores,
+    int? turnId,
+    int? stateVersion,
+    int? turnDeadlineTimestamp,
+    Map<int, PlayerSeatModel>? seats,
+  }) {
+    return GameStateModel(
+      roomId: roomId,
+      gameMode: gameMode,
+      kingdomType: kingdomType,
+      currentPhase: currentPhase ?? this.currentPhase,
+      currentKingdomIndex: currentKingdomIndex ?? this.currentKingdomIndex,
+      kingdomOwnerSeat: kingdomOwnerSeat ?? this.kingdomOwnerSeat,
+      currentTurnSeat: currentTurnSeat ?? this.currentTurnSeat,
+      mySeat: mySeat,
+      activeContracts: activeContracts ?? this.activeContracts,
+      consumedContracts: consumedContracts ?? this.consumedContracts,
+      myHand: myHand ?? this.myHand,
+      otherHandCounts: otherHandCounts,
+      doubledCards: doubledCards ?? this.doubledCards,
+      currentTrickCards: currentTrickCards ?? this.currentTrickCards,
+      trixColumns: trixColumns ?? this.trixColumns,
+      trixFinishingOrder: trixFinishingOrder,
+      scores: scores ?? this.scores,
+      turnId: turnId ?? this.turnId,
+      stateVersion: stateVersion ?? this.stateVersion,
+      turnDeadlineTimestamp: turnDeadlineTimestamp ?? this.turnDeadlineTimestamp,
+      seats: seats ?? this.seats,
+    );
+  }
+
   factory GameStateModel.fromJson(Map<String, dynamic> json) {
     final rawTurnSeat = json['currentTurnSeat'];
-    final parsedTurnSeat = rawTurnSeat != null ? (rawTurnSeat as num).toInt() : null;
+    final parsedTurnSeat = rawTurnSeat != null ? int.tryParse(rawTurnSeat.toString()) : null;
 
     final rawMySeat = json['mySeat'];
-    final parsedMySeat = rawMySeat != null ? (rawMySeat as num).toInt() : 0;
+    final parsedMySeat = rawMySeat != null ? (int.tryParse(rawMySeat.toString()) ?? 0) : 0;
 
     final rawOwnerSeat = json['kingdomOwnerSeat'];
-    final parsedOwnerSeat = rawOwnerSeat != null ? (rawOwnerSeat as num).toInt() : 0;
+    final parsedOwnerSeat = rawOwnerSeat != null ? (int.tryParse(rawOwnerSeat.toString()) ?? 0) : 0;
 
     final phase = (json['currentPhase'] ?? json['gamePhase'] ?? 'KINGDOM_SELECTION') as String;
 
     final rawHand = json['myHand'] as List<dynamic>? ?? [];
     final hand = rawHand.map((c) => CardModel.fromJson(c as Map<String, dynamic>)).toList();
 
-    final rawTrick = json['currentTrick'] as Map<String, dynamic>?;
-    final rawTrickCards = rawTrick?['cards'] as List<dynamic>? ?? [];
+    // Support both List (PlayerViewSerializer) and Map { cards: [...] }
+    final rawTrick = json['currentTrick'];
+    final List<dynamic> rawTrickCards = rawTrick is List
+        ? rawTrick
+        : (rawTrick is Map<String, dynamic> ? (rawTrick['cards'] as List<dynamic>? ?? []) : []);
     final trickCards = rawTrickCards.map((c) => PlayedCardModel.fromJson(c as Map<String, dynamic>)).toList();
 
     final rawCols = json['trixColumns'] as Map<String, dynamic>? ?? {};
     final cols = rawCols.map((k, v) => MapEntry(k, TrixColumnModel.fromJson(v as Map<String, dynamic>)));
 
-    final rawScores = json['scores'] as Map<String, dynamic>? ?? {};
-    final scoresMap = rawScores.map((k, v) => MapEntry(int.parse(k.toString()), (v as num).toInt()));
+    // Support both flat scores map and { totalScores: {...} }
+    final rawScoresObj = json['scores'];
+    final Map<String, dynamic> rawScores = rawScoresObj is Map<String, dynamic>
+        ? (rawScoresObj['totalScores'] is Map<String, dynamic>
+            ? rawScoresObj['totalScores'] as Map<String, dynamic>
+            : rawScoresObj)
+        : {};
+    final scoresMap = <int, int>{};
+    rawScores.forEach((k, v) {
+      final seatKey = int.tryParse(k.toString());
+      if (seatKey != null && v is num) {
+        scoresMap[seatKey] = v.toInt();
+      }
+    });
 
-    final rawSeats = json['seats'] as Map<String, dynamic>? ?? {};
-    final seatsMap = rawSeats.map((k, v) => MapEntry(int.parse(k.toString()), PlayerSeatModel.fromJson(v as Map<String, dynamic>)));
+    // Support both seats map and opponents array
+    final rawSeats = json['seats'] as Map<String, dynamic>?;
+    final Map<int, PlayerSeatModel> seatsMap = {};
+    if (rawSeats != null) {
+      rawSeats.forEach((k, v) {
+        final seatKey = int.tryParse(k.toString());
+        if (seatKey != null && v is Map<String, dynamic>) {
+          seatsMap[seatKey] = PlayerSeatModel.fromJson(v);
+        }
+      });
+    } else if (json['opponents'] is List) {
+      seatsMap[parsedMySeat] = PlayerSeatModel(
+        seat: parsedMySeat,
+        displayName: 'You',
+        cardCount: hand.length,
+      );
+      for (final opp in json['opponents'] as List<dynamic>) {
+        if (opp is Map<String, dynamic>) {
+          final model = PlayerSeatModel.fromJson(opp);
+          seatsMap[model.seat] = model;
+        }
+      }
+    }
+
+    // Parse doubled cards from either doubledCardsOnTable [{card, declaredBySeat}] or doubledCards [Card]
+    final List<CardModel> parsedDoubled = [];
+    if (json['doubledCardsOnTable'] is List) {
+      for (final item in json['doubledCardsOnTable'] as List<dynamic>) {
+        if (item is Map<String, dynamic>) {
+          final seat = (item['declaredBySeat'] as num?)?.toInt();
+          final cardMap = item['card'] as Map<String, dynamic>? ?? item;
+          parsedDoubled.add(CardModel.fromJson(cardMap, overrideDoubledBySeat: seat));
+        }
+      }
+    } else if (json['doubledCards'] is List) {
+      for (final item in json['doubledCards'] as List<dynamic>) {
+        if (item is Map<String, dynamic>) {
+          parsedDoubled.add(CardModel.fromJson(item));
+        }
+      }
+    }
+
+    final rawKingdomIdx = json['currentKingdomIndex'] ?? (json['kingdomIndex'] != null ? (json['kingdomIndex'] as num).toInt() - 1 : 0);
 
     return GameStateModel(
       roomId: json['roomId'] as String? ?? '',
       gameMode: json['gameMode'] as String? ?? 'SOLO',
       kingdomType: json['kingdomType'] as String? ?? 'FREE_MERCY',
       currentPhase: phase,
-      currentKingdomIndex: (json['currentKingdomIndex'] as num?)?.toInt() ?? 0,
+      currentKingdomIndex: (rawKingdomIdx as num?)?.toInt() ?? 0,
       kingdomOwnerSeat: parsedOwnerSeat,
       currentTurnSeat: parsedTurnSeat,
       mySeat: parsedMySeat,
       activeContracts: (json['activeContracts'] as List<dynamic>? ?? []).map((e) => e.toString()).toList(),
+      consumedContracts: (json['consumedContracts'] as List<dynamic>? ?? []).map((e) => e.toString()).toList(),
       myHand: hand,
-      doubledCards: (json['doubledCards'] as List<dynamic>? ?? []).map((c) => CardModel.fromJson(c as Map<String, dynamic>)).toList(),
+      doubledCards: parsedDoubled,
       currentTrickCards: trickCards,
       trixColumns: cols,
       trixFinishingOrder: (json['trixFinishingOrder'] as List<dynamic>? ?? []).map((e) => (e as num).toInt()).toList(),
       scores: scoresMap,
       turnId: (json['turnId'] as num?)?.toInt() ?? 0,
       stateVersion: (json['stateVersion'] as num?)?.toInt() ?? 0,
-      turnDeadlineTimestamp: (json['turnDeadlineTimestamp'] as num?)?.toInt(),
+      turnDeadlineTimestamp: (json['deadlineAt'] ?? json['turnDeadlineTimestamp']) != null
+          ? ((json['deadlineAt'] ?? json['turnDeadlineTimestamp']) as num).toInt()
+          : null,
       seats: seatsMap,
     );
   }
 }
-

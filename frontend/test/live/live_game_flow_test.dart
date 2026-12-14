@@ -7,6 +7,7 @@ import '../../lib/features/game/presentation/widgets/call_off_banner.dart';
 import '../../lib/features/game/presentation/widgets/score_sheet_modal.dart';
 import '../../lib/features/game/presentation/screens/game_table_screen.dart';
 import '../../lib/features/leaderboard/presentation/screens/leaderboard_screen.dart';
+import '../../lib/features/lobby/presentation/screens/create_room_screen.dart';
 
 void main() {
   group('Seat Rotation & Normalization Logic', () {
@@ -159,6 +160,96 @@ void main() {
       expect(find.text('Champion'), findsOneWidget);
       expect(find.text('540 pts'), findsOneWidget);
       expect(find.text('Wins: 42 • Win Rate: 75.5%'), findsOneWidget);
+    });
+
+    testWidgets('CreateRoomScreen renders both Game Mode and Kingdom Mode selectors', (tester) async {
+      Map<String, dynamic>? emittedPayload;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: CreateRoomScreen(
+            onCreateRoom: (payload) => emittedPayload = payload,
+          ),
+        ),
+      );
+
+      expect(find.byKey(const Key('game_mode_solo')), findsOneWidget);
+      expect(find.byKey(const Key('game_mode_team')), findsOneWidget);
+      expect(find.byKey(const Key('kingdom_mode_free_mercy')), findsOneWidget);
+      expect(find.byKey(const Key('kingdom_mode_crazy_complex')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('game_mode_team')));
+      await tester.tap(find.byKey(const Key('kingdom_mode_crazy_complex')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('create_room_submit_btn')));
+      await tester.pump();
+
+      expect(emittedPayload?['gameMode'], 'TEAM');
+      expect(emittedPayload?['kingdomType'], 'CRAZY_COMPLEX');
+    });
+
+    testWidgets('GameTableScreen keeps local 13 cards visible during KINGDOM_SELECTION, shows crown, per-seat x2, and score delta bubbles', (tester) async {
+      final hand = List.generate(
+        13,
+        (i) => CardModel(id: 'CLUBS_${i + 2}', suit: 'CLUBS', rank: i + 2, power: i + 2),
+      );
+
+      final initialState = GameStateModel(
+        roomId: 'room-ui',
+        currentPhase: 'KINGDOM_SELECTION',
+        kingdomOwnerSeat: 0,
+        currentTurnSeat: 0,
+        mySeat: 0,
+        myHand: hand,
+        doubledCards: const [
+          CardModel(
+            id: 'SPADES_Q',
+            suit: 'SPADES',
+            rank: 'Q',
+            power: 12,
+            isDoubled: true,
+            doubledBySeat: 2,
+          ),
+        ],
+        scores: const {0: 0, 1: 0, 2: 0, 3: 0},
+        seats: const {
+          0: PlayerSeatModel(seat: 0, displayName: 'Alice'),
+          1: PlayerSeatModel(seat: 1, displayName: 'Bob'),
+          2: PlayerSeatModel(seat: 2, displayName: 'Charlie'),
+          3: PlayerSeatModel(seat: 3, displayName: 'David'),
+        },
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: GameTableScreen(gameState: initialState),
+        ),
+      );
+
+      // Item 5: Contract selection dialog AND bottom hand cards remain visible
+      expect(find.byKey(const Key('contract_selection_dialog')), findsOneWidget);
+      expect(find.text('Alice'), findsOneWidget);
+
+      // Item 8: Crown icon on kingdomOwnerSeat
+      expect(find.byKey(const Key('kingdom_owner_crown')), findsOneWidget);
+
+      // Item 6: Doubled card chip anchored specifically to Seat 2
+      expect(find.byKey(const Key('doubled_cards_seat_2')), findsOneWidget);
+      expect(find.text('x2'), findsOneWidget);
+
+      // Item 7: Trigger score update and verify floating delta bubble
+      final updatedState = initialState.copyWith(
+        currentPhase: 'TRICK_PLAY',
+        scores: const {0: 25, 1: -50, 2: 0, 3: 0},
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: GameTableScreen(gameState: updatedState),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.text('+25'), findsOneWidget);
+      expect(find.text('-50'), findsOneWidget);
     });
   });
 }

@@ -45,6 +45,7 @@ export interface SanitizedPlayerGameState {
   kingdomOwnerSeat: number;
   currentTurnSeat: number;
   activeContracts: ContractType[];
+  consumedContracts: ContractType[];
   kingdomType: KingdomType;
   gameMode: GameMode;
   turnTimeLimit: number; // in seconds (10, 20, 30)
@@ -190,6 +191,7 @@ export class PlayerViewSerializer {
       kingdomOwnerSeat: Number(kingdom ? kingdom.ownerSeat : 0),
       currentTurnSeat: Number(matchState.currentTurnSeat),
       activeContracts: [...matchState.activeContracts],
+      consumedContracts: kingdom ? [...kingdom.consumedContracts] : [],
       kingdomType: matchState.kingdomType,
       gameMode: matchState.gameMode,
       turnTimeLimit: options?.turnTimeLimit ?? 20,

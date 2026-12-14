@@ -344,8 +344,16 @@ export class TrixEngine {
     this.state.currentTrick = { leadSuit: null, cards: [] };
     this.state.currentTurnSeat = winnerSeat;
 
-    // Check if round finished (13 tricks completed)
-    if (this.state.trickHistory.length === 13) {
+    // Early termination: when KING_OF_HEARTS is played alone, end the deal as soon as K♥ is captured
+    const isSoloKingOfHearts =
+      this.state.activeContracts.length === 1 &&
+      this.state.activeContracts[0] === 'KING_OF_HEARTS';
+    const kingOfHeartsCaptured = completedTrick.cards.some(
+      (tc) => tc.card.suit === 'HEARTS' && tc.card.rank === 'K',
+    );
+
+    // Check if round finished (13 tricks completed or solo King of Hearts captured)
+    if ((isSoloKingOfHearts && kingOfHeartsCaptured) || this.state.trickHistory.length === 13) {
       const res = this.finalizeNegativeContract();
       return {
         contractEnded: true,
@@ -455,7 +463,8 @@ export class TrixEngine {
 
     // Check if Trix contract has completed (all 4 seats placed)
     if (this.state.trixFinishingOrder.length === 4) {
-      const trixScores = TrixContract.calculateTrixScores(this.state.trixFinishingOrder);
+      const finishedOrderSnapshot = [...this.state.trixFinishingOrder];
+      const trixScores = TrixContract.calculateTrixScores(finishedOrderSnapshot);
       for (let s = 0; s < 4; s++) {
         this.state.scores[s] += trixScores[s];
       }
@@ -467,7 +476,7 @@ export class TrixEngine {
       this.checkKingdomOrMatchEnd();
 
       return {
-        finishedOrder: this.state.trixFinishingOrder,
+        finishedOrder: finishedOrderSnapshot,
         isContractOver: true,
         scores: trixScores,
       };

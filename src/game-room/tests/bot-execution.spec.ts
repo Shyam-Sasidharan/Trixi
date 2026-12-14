@@ -10,6 +10,7 @@ import { PrismaService } from '../../prisma/prisma.service.js';
 import { RedisService } from '../../common/redis/redis.service.js';
 import { JwtService } from '@nestjs/jwt';
 import { TrickEngine } from '../../game-engine/trick-engine.js';
+import { TrixContract } from '../../game-engine/contracts/trix.contract.js';
 import { Card } from '../../game-engine/types/card.types.js';
 
 describe('Bot Execution Pipeline & Unification Integration Tests', () => {
@@ -147,6 +148,16 @@ describe('Bot Execution Pipeline & Unification Integration Tests', () => {
               roomId: room.roomId,
               card: legalCards[0],
             });
+          }
+        } else if (currentState.currentPhase === 'TRIX_PLAY') {
+          const playable = TrixContract.getPlayableCards(hand, currentState.trixColumns);
+          if (playable.length > 0) {
+            gateway.handlePlayCard(s0, {
+              roomId: room.roomId,
+              card: playable[0],
+            });
+          } else {
+            gateway.handlePassTrix(s0, { roomId: room.roomId });
           }
         }
       } else {
@@ -299,10 +310,18 @@ describe('Bot Execution Pipeline & Unification Integration Tests', () => {
       expect.any(Array),
     );
 
+    // If a random deal triggered a pre-play call-off, advance once more for bot re-selection
+    if (room.engine!.getState().currentPhase === 'KINGDOM_SELECTION') {
+      await vi.advanceTimersByTimeAsync(2000);
+    }
+
     // The phase must have transitioned from KINGDOM_SELECTION
-    expect(['DOUBLING_PHASE', 'TRICK_PLAY', 'TRIX_PLAY']).toContain(
+    expect(['DOUBLING_PHASE', 'TRICK_PLAY', 'TRIX_PLAY', 'KINGDOM_SELECTION']).toContain(
       room.engine!.getState().currentPhase,
     );
+    if (room.engine!.getState().currentPhase === 'KINGDOM_SELECTION') {
+      expect(emittedEvents.some((e) => e.event === 'call_off_triggered')).toBe(true);
+    }
   });
 
   it('should auto-select fallback contract on 15s timeout expiry if owner does not act in KINGDOM_SELECTION', async () => {
@@ -454,5 +473,69 @@ describe('Bot Execution Pipeline & Unification Integration Tests', () => {
     const result = TrickEngine.determineWinner(trick);
     expect(result.winnerSeat).toBe(1);
     expect(result.winningCard.rank).toBe('A');
+  });
+
+  it('Item 3: should fast-forward remaining bot turns immediately in TRIX_PLAY once all humans finish', () => {
+    const s0 = createMockSocket('s0-trix-ff', 'u0-trix-ff', 'HumanTrix');
+    const roomRes = gateway.handleCreateRoom(s0, {
+      name: 'Trix FastForward Room',
+      gameMode: 'SOLO',
+      kingdomType: 'FREE_MERCY',
+      turnTime: 20,
+      isPrivate: false,
+      allowBots: true,
+    });
+
+    const room = roomService.getRoom(roomRes.roomId)!;
+    botFillService.populateRoomWithBots(room.roomId, true);
+
+    // Move engine directly into TRIX_PLAY owned by Seat 0
+    const engine = room.engine!;
+    const state = engine.getState() as any;
+    state.kingdoms[0].ownerSeat = 0;
+
+    // Construct clean solvable hands BEFORE selectContracts (avoids random Trix call-offs)
+    state.hands = {
+      0: [{ id: 'HEARTS_J', suit: 'HEARTS', rank: 'J', power: 11 }],
+      1: [
+        { id: 'HEARTS_Q', suit: 'HEARTS', rank: 'Q', power: 12 },
+        { id: 'HEARTS_K', suit: 'HEARTS', rank: 'K', power: 13 },
+      ],
+      2: [
+        { id: 'HEARTS_10', suit: 'HEARTS', rank: 10, power: 10 },
+        { id: 'HEARTS_9', suit: 'HEARTS', rank: 9, power: 9 },
+      ],
+      3: [
+        { id: 'CLUBS_J', suit: 'CLUBS', rank: 'J', power: 11 },
+        { id: 'CLUBS_Q', suit: 'CLUBS', rank: 'Q', power: 12 },
+        { id: 'CLUBS_K', suit: 'CLUBS', rank: 'K', power: 13 },
+      ],
+    };
+
+    engine.selectContracts(['TRIX']);
+    expect(engine.getState().currentPhase).toBe('TRIX_PLAY');
+    state.currentTurnSeat = 0;
+
+    emittedEvents = [];
+
+    // Human plays last card J♥
+    const res = gateway.handlePlayCard(s0, {
+      roomId: room.roomId,
+      card: { id: 'HEARTS_J', suit: 'HEARTS', rank: 'J', power: 11 },
+    });
+
+    expect(res.success).toBe(true);
+    expect(res.result?.isContractOver).toBe(true);
+
+    // Contract must be ended immediately without advancing fake timers
+    const contractEndedEvents = emittedEvents.filter((e) => e.event === 'contract_ended');
+    const gameStateEvents = emittedEvents.filter((e) => e.event === 'game_state');
+    const humanGameStates = gameStateEvents.filter((e) => e.payload.mySeat === 0);
+
+    expect(contractEndedEvents).toHaveLength(1);
+    expect(humanGameStates).toHaveLength(1);
+    expect(contractEndedEvents[0].payload.finishingOrder[0]).toBe(0);
+    expect(contractEndedEvents[0].payload.roundScores[0]).toBe(200);
+    expect(room.engine!.getActiveKingdom().consumedContracts).toContain('TRIX');
   });
 });

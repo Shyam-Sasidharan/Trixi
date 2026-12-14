@@ -11,6 +11,7 @@ class PlayerAreaWidget extends StatelessWidget {
   final int remainingSeconds;
   final int score;
   final List<CardModel> hand;
+  final List<CardModel> doubledCards;
   final void Function(CardModel card)? onPlayCard;
 
   const PlayerAreaWidget({
@@ -22,6 +23,7 @@ class PlayerAreaWidget extends StatelessWidget {
     this.remainingSeconds = 0,
     this.score = 0,
     this.hand = const [],
+    this.doubledCards = const [],
     this.onPlayCard,
   }) : super(key: key);
 
@@ -46,10 +48,10 @@ class PlayerAreaWidget extends StatelessWidget {
     final displayName = player?.displayName ?? 'Seat';
     final cardCount = position == PlayerPosition.bottom ? hand.length : (player?.cardCount ?? 0);
 
-    return Container(
+    final seatHud = Container(
       padding: const EdgeInsets.all(6),
       decoration: BoxDecoration(
-        color: Colors.black.withOpacity(0.4),
+        color: Colors.black.withOpacity(0.45),
         borderRadius: BorderRadius.circular(12),
         border: Border.all(
           color: isTurn ? Colors.amberAccent : Colors.white24,
@@ -111,6 +113,7 @@ class PlayerAreaWidget extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Row(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
                         displayName,
@@ -123,16 +126,46 @@ class PlayerAreaWidget extends StatelessWidget {
                       ),
                       if (isKingdomOwner) ...[
                         const SizedBox(width: 4),
-                        const Icon(Icons.star, color: Colors.amber, size: 14),
+                        const Icon(
+                          Icons.workspace_premium,
+                          key: Key('kingdom_owner_crown'),
+                          color: Colors.amber,
+                          size: 16,
+                        ),
                       ],
                     ],
                   ),
-                  Text(
-                    'Score: $score | Cards: $cardCount',
-                    style: TextStyle(
-                      color: score >= 0 ? Colors.greenAccent : Colors.redAccent,
-                      fontSize: 11,
-                    ),
+                  const SizedBox(height: 2),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                        decoration: BoxDecoration(
+                          color: score >= 0
+                              ? Colors.green.shade900.withOpacity(0.75)
+                              : Colors.red.shade900.withOpacity(0.75),
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(
+                            color: score >= 0 ? Colors.greenAccent : Colors.redAccent,
+                            width: 0.8,
+                          ),
+                        ),
+                        child: Text(
+                          'Score: $score',
+                          style: TextStyle(
+                            color: score >= 0 ? Colors.greenAccent : Colors.redAccent,
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        'Cards: $cardCount',
+                        style: const TextStyle(color: Colors.white70, fontSize: 10.5),
+                      ),
+                    ],
                   ),
                 ],
               ),
@@ -143,6 +176,109 @@ class PlayerAreaWidget extends StatelessWidget {
             _buildHandView(context),
           ],
         ],
+      ),
+    );
+
+    if (doubledCards.isEmpty) {
+      return seatHud;
+    }
+
+    final doubledChipStrip = _buildDoubledChips();
+
+    // Anchor revealed x2 cards directly in front of the doubling seat toward the table center
+    switch (position) {
+      case PlayerPosition.bottom:
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            doubledChipStrip,
+            const SizedBox(height: 4),
+            seatHud,
+          ],
+        );
+      case PlayerPosition.top:
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            seatHud,
+            const SizedBox(height: 4),
+            doubledChipStrip,
+          ],
+        );
+      case PlayerPosition.left:
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            seatHud,
+            const SizedBox(width: 6),
+            doubledChipStrip,
+          ],
+        );
+      case PlayerPosition.right:
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            doubledChipStrip,
+            const SizedBox(width: 6),
+            seatHud,
+          ],
+        );
+    }
+  }
+
+  Widget _buildDoubledChips() {
+    return Container(
+      key: Key('doubled_cards_seat_${player?.seat ?? position.name}'),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+      decoration: BoxDecoration(
+        color: Colors.black.withOpacity(0.6),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: Colors.amberAccent, width: 1.2),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: doubledCards.map((card) {
+          final isRed = card.suit == 'HEARTS' || card.suit == 'DIAMONDS';
+          return Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 3),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Text(
+                    '${card.rank}${_suitSymbol(card.suit)}',
+                    style: TextStyle(
+                      color: isRed ? Colors.red.shade700 : Colors.black87,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 11,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 3),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                  decoration: BoxDecoration(
+                    color: Colors.amber,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: const Text(
+                    'x2',
+                    style: TextStyle(
+                      color: Colors.black,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 10,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          );
+        }).toList(),
       ),
     );
   }
@@ -216,4 +352,3 @@ class PlayerAreaWidget extends StatelessWidget {
     }
   }
 }
-

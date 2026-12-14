@@ -50,19 +50,6 @@ export class TrickEngine {
         }
       }
 
-      // Hearts leading rule (when King of Hearts contract is active):
-      if (card.suit === 'HEARTS' && activeContracts.includes('KING_OF_HEARTS')) {
-        if (!brokenSuits.has('HEARTS')) {
-          const onlyHearts = hand.every((c) => c.suit === 'HEARTS');
-          if (!onlyHearts) {
-            return {
-              valid: false,
-              reason: 'Cannot lead Hearts until broken, unless hand holds only Hearts',
-            };
-          }
-        }
-      }
-
       return { valid: true };
     }
 
