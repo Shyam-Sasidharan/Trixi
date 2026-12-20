@@ -682,21 +682,130 @@ export class GameRoomService {
 
   /**
    * Persists completed match to PostgreSQL (MatchHistory, MatchParticipant, and UserStats).
+   * Safely skips AI bots and ephemeral guests so human players' wins, scores, coins, and XP always save.
    */
   public async saveMatchHistory(room: ActiveGameRoom): Promise<void> {
     if (!room.engine) return;
     const state = room.engine.getState();
 
-    // Determine highest score as winning score
     const scores = state.scores;
     const rankings = ScoringEngine.computeRankings(scores);
+    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
     let maxScore = -Infinity;
     for (let s = 0; s < 4; s++) {
-      if (scores[s] > maxScore) {
-        maxScore = scores[s];
+      if ((scores[s] ?? 0) > maxScore) {
+        maxScore = scores[s] ?? 0;
       }
     }
 
+    const teamScores =
+      room.gameMode === 'TEAM' ? ScoringEngine.aggregateTeamScores(scores) : null;
+    const winningScore = teamScores
+      ? Math.max(teamScores.team1, teamScores.team2)
+      : maxScore;
+
+    const isSeatWinner = (seat: number): boolean => {
+      if (teamScores) {
+        const isTeam1 = seat === 0 || seat === 2;
+        return isTeam1
+          ? teamScores.team1 >= teamScores.team2
+          : teamScores.team2 >= teamScores.team1;
+      }
+      return (scores[seat] ?? 0) === maxScore;
+    };
+
+    // Identify registered human candidates (exclude bots, guests, and zeroed placeholder UUIDs)
+    const candidateSeats: Array<{ seat: number; player: ActivePlayer }> = [];
+    for (let s = 0; s < 4; s++) {
+      const player = room.players[s];
+      if (!player) continue;
+      if (player.isBot) continue;
+      if (
+        !player.userId ||
+        player.userId.startsWith('guest-') ||
+        player.userId.startsWith('00000000') ||
+        player.userId.startsWith('b0700001-') ||
+        !uuidRegex.test(player.userId)
+      ) {
+        continue;
+      }
+      candidateSeats.push({ seat: s, player });
+    }
+
+    if (candidateSeats.length === 0) {
+      this.logger.debug(`Skipping DB match persistence for room ${room.roomId}: no registered human players.`);
+      return;
+    }
+
+    // Verify which candidate userIds actually exist in PostgreSQL User table to avoid FK violations
+    let verifiedUserIds = new Set<string>(candidateSeats.map((c) => c.player.userId));
+    if (this.prisma?.user && typeof this.prisma.user.findMany === 'function') {
+      try {
+        const existingUsers = await this.prisma.user.findMany({
+          where: { id: { in: candidateSeats.map((c) => c.player.userId) } },
+          select: { id: true },
+        });
+        verifiedUserIds = new Set(existingUsers.map((u) => u.id));
+      } catch (lookupErr: any) {
+        this.logger.warn(`Failed to verify user IDs before match persistence: ${lookupErr.message}`);
+      }
+    }
+
+    const verifiedHumanSeats = candidateSeats.filter((c) =>
+      verifiedUserIds.has(c.player.userId),
+    );
+
+    if (verifiedHumanSeats.length === 0) {
+      this.logger.debug(`Skipping DB match persistence for room ${room.roomId}: no persisted User rows found.`);
+      return;
+    }
+
+    // 1. Update individual registered human stats, coins, and XP independently
+    let anyStatsUpdated = false;
+    if (this.prisma?.user && typeof this.prisma.user.update === 'function') {
+      for (const { seat, player } of verifiedHumanSeats) {
+        const isWin = isSeatWinner(seat);
+        const coinDelta = isWin ? 120 : -80;
+        const xpGain = 50;
+        const seatScore = scores[seat] ?? 0;
+
+        try {
+          await this.prisma.user.update({
+            where: { id: player.userId },
+            data: {
+              xp: { increment: xpGain },
+              coins: { increment: coinDelta },
+              stats: {
+                upsert: {
+                  create: {
+                    gamesPlayed: 1,
+                    wins: isWin ? 1 : 0,
+                    losses: !isWin ? 1 : 0,
+                    soloWins: isWin && room.gameMode === 'SOLO' ? 1 : 0,
+                    teamWins: isWin && room.gameMode === 'TEAM' ? 1 : 0,
+                    totalScore: seatScore,
+                  },
+                  update: {
+                    gamesPlayed: { increment: 1 },
+                    wins: isWin ? { increment: 1 } : undefined,
+                    losses: !isWin ? { increment: 1 } : undefined,
+                    soloWins: isWin && room.gameMode === 'SOLO' ? { increment: 1 } : undefined,
+                    teamWins: isWin && room.gameMode === 'TEAM' ? { increment: 1 } : undefined,
+                    totalScore: { increment: seatScore },
+                  },
+                },
+              },
+            },
+          });
+          anyStatsUpdated = true;
+        } catch (statErr: any) {
+          this.logger.warn(`Could not update stats for player ${player.userId}: ${statErr.message}`);
+        }
+      }
+    }
+
+    // 2. Record MatchHistory + MatchParticipant rows ONLY for verified DB human users
     try {
       if (this.prisma && this.prisma.matchHistory) {
         const match = await this.prisma.matchHistory.create({
@@ -704,59 +813,28 @@ export class GameRoomService {
             roomId: room.roomId,
             gameMode: room.gameMode,
             kingdomType: room.kingdomType,
-            winningScore: maxScore,
+            winningScore,
             playerScores: scores as any,
             participants: {
-              create: room.players.map((p, idx) => ({
-                seatIndex: idx,
-                finalScore: scores[idx] ?? 0,
-                rank: rankings.find((r) => r.seat === idx)?.rank,
-                isWinner: scores[idx] === maxScore,
-                userId: p?.userId ?? '00000000-0000-0000-0000-000000000000',
+              create: verifiedHumanSeats.map(({ seat, player }) => ({
+                seatIndex: seat,
+                finalScore: scores[seat] ?? 0,
+                rank: rankings.find((r) => r.seat === seat)?.rank,
+                isWinner: isSeatWinner(seat),
+                userId: player.userId,
               })),
             },
           },
         });
-
-        // Update stats and award coins/XP for registered players
-        for (let s = 0; s < 4; s++) {
-          const player = room.players[s];
-          if (!player || player.userId.startsWith('00000000')) continue;
-
-          const isWin = scores[s] === maxScore;
-          const coinDelta = isWin ? 120 : -80;
-          const xpGain = 50;
-
-          try {
-            await this.prisma.user.update({
-              where: { id: player.userId },
-              data: {
-                xp: { increment: xpGain },
-                coins: { increment: coinDelta },
-                stats: {
-                  update: {
-                    gamesPlayed: { increment: 1 },
-                    wins: isWin ? { increment: 1 } : undefined,
-                    losses: !isWin ? { increment: 1 } : undefined,
-                    soloWins: isWin && room.gameMode === 'SOLO' ? { increment: 1 } : undefined,
-                    teamWins: isWin && room.gameMode === 'TEAM' ? { increment: 1 } : undefined,
-                    totalScore: { increment: scores[s] ?? 0 },
-                  },
-                },
-              },
-            });
-          } catch (statErr: any) {
-            this.logger.warn(`Could not update stats for player ${player.userId}: ${statErr.message}`);
-          }
-        }
         this.logger.log(`Match persisted successfully: ${match.id}`);
-
-        if (this.redisService) {
-          await this.redisService.del('leaderboard:global').catch(() => {});
-        }
       }
     } catch (err: any) {
-      this.logger.error(`Failed to save match history: ${err.message}`, err.stack);
+      this.logger.error(`Failed to save match history record: ${err.message}`, err.stack);
+    }
+
+    // 3. Invalidate global leaderboard Redis cache whenever any player stats changed
+    if (anyStatsUpdated && this.redisService) {
+      await this.redisService.del('leaderboard:global').catch(() => {});
     }
   }
 }

@@ -144,4 +144,162 @@ describe('GameRoomService & RoomTimerService', () => {
     expect(fallbackCard).toBeDefined();
     expect(fallbackCard?.power).toBeGreaterThanOrEqual(2);
   });
+
+  it('should persist human wins, totalScore, coins, XP, and invalidate leaderboard cache even when playing with AI bots or guests', async () => {
+    const humanUuid = '11111111-1111-4111-8111-111111111111';
+    const botUuid = 'b0700001-0001-4000-8000-000000000001';
+    const mockRedis: any = { del: vi.fn().mockResolvedValue(1) };
+
+    const mockPrismaWithFind = {
+      matchHistory: { create: vi.fn().mockResolvedValue({ id: 'match-1' }) },
+      user: {
+        findMany: vi.fn().mockResolvedValue([{ id: humanUuid }]),
+        update: vi.fn().mockResolvedValue({}),
+      },
+    };
+
+    const serviceWithDeps = new GameRoomService(
+      mockPrismaWithFind as any,
+      mockRedis,
+    );
+
+    const room = serviceWithDeps.createRoom(
+      { id: humanUuid, displayName: 'RealHuman' },
+      's0',
+      { gameMode: 'SOLO' },
+    );
+    serviceWithDeps.joinRoom(
+      { id: botUuid, displayName: 'Bot 1', isBot: true } as any,
+      'bot-s1',
+      room.roomId,
+    );
+    serviceWithDeps.joinRoom(
+      { id: 'guest-abc123', displayName: 'Guest Player' },
+      's2',
+      room.roomId,
+    );
+    serviceWithDeps.joinRoom(
+      { id: 'b0700001-0002-4000-8000-000000000002', displayName: 'Bot 2', isBot: true } as any,
+      'bot-s3',
+      room.roomId,
+    );
+
+    // Simulate final match scores where Seat 0 (human) wins with +240
+    const engineState = room.engine!.getState() as any;
+    engineState.scores = { 0: 240, 1: 100, 2: -50, 3: 50 };
+
+    await serviceWithDeps.saveMatchHistory(room);
+
+    // 1. Registered human user stats updated via upsert (+120 coins, +50 xp, +1 win, +240 totalScore)
+    expect(mockPrismaWithFind.user.update).toHaveBeenCalledTimes(1);
+    expect(mockPrismaWithFind.user.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: humanUuid },
+        data: expect.objectContaining({
+          xp: { increment: 50 },
+          coins: { increment: 120 },
+          stats: {
+            upsert: expect.objectContaining({
+              create: expect.objectContaining({
+                gamesPlayed: 1,
+                wins: 1,
+                losses: 0,
+                soloWins: 1,
+                totalScore: 240,
+              }),
+              update: expect.objectContaining({
+                gamesPlayed: { increment: 1 },
+                wins: { increment: 1 },
+                soloWins: { increment: 1 },
+                totalScore: { increment: 240 },
+              }),
+            }),
+          },
+        }),
+      }),
+    );
+
+    // 2. MatchHistory participants ONLY include verified registered human (excludes bots & guests)
+    expect(mockPrismaWithFind.matchHistory.create).toHaveBeenCalledTimes(1);
+    const createArg = mockPrismaWithFind.matchHistory.create.mock.calls[0][0];
+    expect(createArg.data.participants.create).toHaveLength(1);
+    expect(createArg.data.participants.create[0]).toMatchObject({
+      seatIndex: 0,
+      userId: humanUuid,
+      finalScore: 240,
+      isWinner: true,
+    });
+
+    // 3. Global leaderboard Redis cache invalidated
+    expect(mockRedis.del).toHaveBeenCalledWith('leaderboard:global');
+  });
+
+  it('should persist Team Mode wins based on combined team scores and survive matchHistory.create failure', async () => {
+    const human0 = '22222222-2222-4222-8222-222222222222';
+    const human2 = '33333333-3333-4333-8333-333333333333';
+    const mockRedis: any = { del: vi.fn().mockResolvedValue(1) };
+
+    const mockPrismaTeam = {
+      matchHistory: { create: vi.fn().mockRejectedValue(new Error('DB constraint error')) },
+      user: {
+        findMany: vi.fn().mockResolvedValue([{ id: human0 }, { id: human2 }]),
+        update: vi.fn().mockResolvedValue({}),
+      },
+    };
+
+    const serviceTeam = new GameRoomService(mockPrismaTeam as any, mockRedis);
+    const room = serviceTeam.createRoom(
+      { id: human0, displayName: 'Team1_A' },
+      's0',
+      { gameMode: 'TEAM' },
+    );
+    serviceTeam.joinRoom({ id: 'guest-opp1', displayName: 'Opp1' }, 's1', room.roomId);
+    serviceTeam.joinRoom({ id: human2, displayName: 'Team1_B' }, 's2', room.roomId);
+    serviceTeam.joinRoom({ id: 'guest-opp2', displayName: 'Opp2' }, 's3', room.roomId);
+
+    // Team 1 (Seats 0+2 = 120 + 80 = 200) beats Team 2 (Seats 1+3 = 150 + (-20) = 130)
+    // Even though Seat 1 has highest individual score (150), Team 1 won!
+    const engineState = room.engine!.getState() as any;
+    engineState.scores = { 0: 120, 1: 150, 2: 80, 3: -20 };
+
+    await serviceTeam.saveMatchHistory(room);
+
+    // Both Team 1 human members receive a teamWin and +120 coins despite matchHistory.create throwing
+    expect(mockPrismaTeam.user.update).toHaveBeenCalledTimes(2);
+    expect(mockPrismaTeam.user.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: human0 },
+        data: expect.objectContaining({
+          coins: { increment: 120 },
+          stats: {
+            upsert: expect.objectContaining({
+              update: expect.objectContaining({
+                wins: { increment: 1 },
+                teamWins: { increment: 1 },
+                totalScore: { increment: 120 },
+              }),
+            }),
+          },
+        }),
+      }),
+    );
+    expect(mockPrismaTeam.user.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: human2 },
+        data: expect.objectContaining({
+          coins: { increment: 120 },
+          stats: {
+            upsert: expect.objectContaining({
+              update: expect.objectContaining({
+                wins: { increment: 1 },
+                teamWins: { increment: 1 },
+                totalScore: { increment: 80 },
+              }),
+            }),
+          },
+        }),
+      }),
+    );
+    expect(mockRedis.del).toHaveBeenCalledWith('leaderboard:global');
+  });
 });
