@@ -7,16 +7,22 @@ import {
 } from '@nestjs/common';
 import bcrypt from 'bcryptjs';
 import { AuthService } from './auth.service.js';
+import { AuthController } from './auth.controller.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { RedisService } from '../common/redis/redis.service.js';
 
 describe('AuthService', () => {
   let service: AuthService;
+  let controller: AuthController;
 
   const mockPrismaService = {
     user: {
       findUnique: vi.fn(),
       findFirst: vi.fn(),
+      create: vi.fn(),
+    },
+    socialAccount: {
+      findUnique: vi.fn(),
       create: vi.fn(),
     },
     refreshToken: {
@@ -47,6 +53,7 @@ describe('AuthService', () => {
     });
 
     const module: TestingModule = await Test.createTestingModule({
+      controllers: [AuthController],
       providers: [
         AuthService,
         { provide: PrismaService, useValue: mockPrismaService },
@@ -56,6 +63,7 @@ describe('AuthService', () => {
     }).compile();
 
     service = module.get<AuthService>(AuthService);
+    controller = module.get<AuthController>(AuthController);
   });
 
   it('should be defined', () => {
@@ -367,6 +375,226 @@ describe('AuthService', () => {
       });
       expect(mockRedisService.blacklistToken).toHaveBeenCalled();
       expect(result.message).toBe('Successfully logged out');
+    });
+  });
+
+  describe('Social Authentication (Google & Facebook)', () => {
+    const originalEnv = { ...process.env };
+
+    beforeEach(() => {
+      process.env.GOOGLE_WEB_CLIENT_ID = 'google-client-123.apps.googleusercontent.com';
+      process.env.FACEBOOK_APP_ID = 'fb-app-123';
+      process.env.FACEBOOK_APP_SECRET = 'fb-secret-456';
+    });
+
+    afterEach(() => {
+      process.env = { ...originalEnv };
+      vi.restoreAllMocks();
+    });
+
+    it('should create a brand-new passwordless user via Google Login (POST /auth/google)', async () => {
+      vi.spyOn((service as any).googleClient, 'verifyIdToken').mockResolvedValue({
+        getPayload: () => ({
+          sub: 'google-sub-001',
+          aud: 'google-client-123.apps.googleusercontent.com',
+          email: 'NewGoogle@Example.com',
+          name: 'Google Ace',
+          picture: 'https://cdn.example.com/g.png',
+        }),
+      });
+
+      mockPrismaService.socialAccount.findUnique.mockResolvedValue(null);
+      mockPrismaService.user.findFirst.mockResolvedValue(null);
+      mockPrismaService.user.create.mockResolvedValue({
+        id: 'usr-google-new',
+        email: 'newgoogle@example.com',
+        phoneNumber: null,
+        passwordHash: null,
+        displayName: 'Google Ace',
+        avatarUrl: 'https://cdn.example.com/g.png',
+        settings: {},
+        stats: { wins: 0, totalScore: 0 },
+      });
+
+      const res = await controller.googleLogin({ idToken: 'valid-google-id-token' });
+
+      expect(res.user.id).toBe('usr-google-new');
+      expect((res.user as any).passwordHash).toBeUndefined();
+      expect(res.accessToken).toBe('test-jwt-token');
+      expect(res.tokens.accessToken).toBe('test-jwt-token');
+      expect(mockPrismaService.user.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            email: 'newgoogle@example.com',
+            passwordHash: null,
+            socialAccounts: {
+              create: {
+                provider: 'GOOGLE',
+                providerId: 'google-sub-001',
+                email: 'newgoogle@example.com',
+              },
+            },
+          }),
+        }),
+      );
+    });
+
+    it('should log in returning social user directly when SocialAccount already exists', async () => {
+      vi.spyOn((service as any).googleClient, 'verifyIdToken').mockResolvedValue({
+        getPayload: () => ({
+          sub: 'google-sub-returning',
+          aud: 'google-client-123.apps.googleusercontent.com',
+          email: 'returning@example.com',
+          name: 'Returning Player',
+        }),
+      });
+
+      mockPrismaService.socialAccount.findUnique.mockResolvedValue({
+        id: 'sa-1',
+        provider: 'GOOGLE',
+        providerId: 'google-sub-returning',
+        user: {
+          id: 'usr-returning',
+          email: 'returning@example.com',
+          displayName: 'Returning Player',
+          passwordHash: null,
+          coins: 5000,
+          stats: { wins: 12 },
+        },
+      });
+
+      const res = await service.googleLogin({ idToken: 'returning-token' });
+
+      expect(res.user.id).toBe('usr-returning');
+      expect(res.user.coins).toBe(5000);
+      expect(mockPrismaService.user.create).not.toHaveBeenCalled();
+    });
+
+    it('should auto-link Google or Facebook login to an existing email/password account', async () => {
+      vi.spyOn((service as any).googleClient, 'verifyIdToken').mockResolvedValue({
+        getPayload: () => ({
+          sub: 'google-sub-link',
+          aud: 'google-client-123.apps.googleusercontent.com',
+          email: 'ExistingPlayer@Trix.com',
+          name: 'Existing User',
+        }),
+      });
+
+      mockPrismaService.socialAccount.findUnique.mockResolvedValue(null);
+      mockPrismaService.user.findFirst.mockResolvedValue({
+        id: 'usr-existing-1',
+        email: 'existingplayer@trix.com',
+        displayName: 'ExistingPlayer',
+        passwordHash: 'bcrypt-hash-here',
+        coins: 3400,
+        xp: 1200,
+        stats: { wins: 9, totalScore: 800 },
+      });
+      mockPrismaService.socialAccount.create.mockResolvedValue({ id: 'sa-linked' });
+
+      const res = await service.googleLogin({ idToken: 'link-token' });
+
+      expect(res.user.id).toBe('usr-existing-1');
+      expect(res.user.coins).toBe(3400);
+      expect(mockPrismaService.socialAccount.create).toHaveBeenCalledWith({
+        data: {
+          userId: 'usr-existing-1',
+          provider: 'GOOGLE',
+          providerId: 'google-sub-link',
+          email: 'existingplayer@trix.com',
+        },
+      });
+      expect(mockPrismaService.user.create).not.toHaveBeenCalled();
+    });
+
+    it('should handle Facebook Login with no email returned (phone-registered FB user)', async () => {
+      const fetchMock = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            data: { is_valid: true, app_id: 'fb-app-123' },
+          }),
+        } as Response)
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            id: 'fb-user-999',
+            name: 'FB Phone User',
+            picture: { data: { url: 'https://graph.fb.com/pic.jpg' } },
+            // No email returned!
+          }),
+        } as Response);
+
+      mockPrismaService.socialAccount.findUnique.mockResolvedValue(null);
+      mockPrismaService.user.create.mockResolvedValue({
+        id: 'usr-fb-no-email',
+        email: null,
+        phoneNumber: null,
+        passwordHash: null,
+        displayName: 'FB Phone User',
+        avatarUrl: 'https://graph.fb.com/pic.jpg',
+        settings: {},
+        stats: {},
+      });
+
+      const res = await controller.facebookLogin({ accessToken: 'valid-fb-token' });
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(res.user.id).toBe('usr-fb-no-email');
+      expect(res.user.email).toBeNull();
+      expect(res.accessToken).toBe('test-jwt-token');
+      expect(mockPrismaService.user.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            email: null,
+            socialAccounts: {
+              create: {
+                provider: 'FACEBOOK',
+                providerId: 'fb-user-999',
+                email: null,
+              },
+            },
+          }),
+        }),
+      );
+    });
+
+    it('should reject invalid or tampered Google and Facebook tokens with 401 Unauthorized', async () => {
+      vi.spyOn((service as any).googleClient, 'verifyIdToken').mockRejectedValue(
+        new Error('Wrong recipient / invalid signature'),
+      );
+
+      await expect(
+        service.googleLogin({ idToken: 'tampered-google-token' }),
+      ).rejects.toThrow(UnauthorizedException);
+
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          data: { is_valid: false, app_id: 'wrong-app' },
+        }),
+      } as Response);
+
+      await expect(
+        service.facebookLogin({ accessToken: 'tampered-fb-token' }),
+      ).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('should return clean 401 without bcrypt crash when social-only user tries password login', async () => {
+      mockPrismaService.user.findUnique.mockResolvedValue({
+        id: 'usr-social-only',
+        email: 'social@example.com',
+        passwordHash: null,
+        socialAccounts: [{ provider: 'GOOGLE' }],
+      });
+
+      await expect(
+        service.login({
+          identifier: 'social@example.com',
+          password: 'anyPassword123',
+        }),
+      ).rejects.toThrow('This account uses Google sign-in. Please continue with that button.');
     });
   });
 });

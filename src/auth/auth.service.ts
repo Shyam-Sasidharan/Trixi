@@ -8,19 +8,32 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
+import { AuthProvider } from '@prisma/client';
+import { OAuth2Client } from 'google-auth-library';
 import bcrypt from 'bcryptjs';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { RedisService } from '../common/redis/redis.service.js';
 import { RegisterDto } from './dto/register.dto.js';
 import { LoginDto } from './dto/login.dto.js';
 import { RefreshTokenDto } from './dto/refresh-token.dto.js';
+import { GoogleLoginDto } from './dto/google-login.dto.js';
+import { FacebookLoginDto } from './dto/facebook-login.dto.js';
 import { JwtPayload } from '../common/guards/auth.guard.js';
+
+export interface SocialProfileInput {
+  provider: AuthProvider;
+  providerId: string;
+  email?: string | null;
+  displayName?: string | null;
+  avatarUrl?: string | null;
+}
 
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
   private readonly jwtSecret = process.env.JWT_SECRET || 'trix-secret-key-change-in-production';
   private readonly refreshSecret = process.env.JWT_REFRESH_SECRET || 'trix-refresh-secret-key-change-in-production';
+  private readonly googleClient = new OAuth2Client();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -182,6 +195,7 @@ export class AuthService {
         include: {
           settings: true,
           stats: true,
+          socialAccounts: true,
         },
       });
     } else {
@@ -203,12 +217,26 @@ export class AuthService {
         include: {
           settings: true,
           stats: true,
+          socialAccounts: true,
         },
       });
     }
 
-    if (!user || !user.passwordHash) {
+    if (!user) {
       throw new UnauthorizedException('Invalid email, phone number, or password');
+    }
+
+    if (!user.passwordHash) {
+      const providers = Array.isArray((user as any).socialAccounts) && (user as any).socialAccounts.length > 0
+        ? (user as any).socialAccounts
+            .map((sa: { provider: string }) =>
+              sa.provider === 'GOOGLE' ? 'Google' : sa.provider === 'FACEBOOK' ? 'Facebook' : sa.provider,
+            )
+            .join('/')
+        : 'Google/Facebook';
+      throw new UnauthorizedException(
+        `This account uses ${providers} sign-in. Please continue with that button.`,
+      );
     }
 
     const isPasswordValid = await bcrypt.compare(dto.password, user.passwordHash);
@@ -228,6 +256,217 @@ export class AuthService {
       user: this.sanitizeUser(user),
       tokens,
     };
+  }
+
+  /**
+   * Shared social login/linking pipeline for Google & Facebook providers.
+   */
+  async handleSocialLogin(profile: SocialProfileInput) {
+    if (!profile.providerId) {
+      throw new UnauthorizedException('Missing provider account identifier');
+    }
+
+    const normalizedEmail = profile.email?.trim()
+      ? profile.email.trim().toLowerCase()
+      : undefined;
+
+    // 1. Lookup existing linked SocialAccount by (provider, providerId)
+    const existingSocial = await this.prisma.socialAccount.findUnique({
+      where: {
+        provider_providerId: {
+          provider: profile.provider,
+          providerId: profile.providerId,
+        },
+      },
+      include: {
+        user: {
+          include: {
+            settings: true,
+            stats: true,
+          },
+        },
+      },
+    });
+
+    let user = existingSocial?.user ?? null;
+
+    // 2. If not linked yet, attempt email lookup (case-insensitive) to link existing user
+    if (!user && normalizedEmail) {
+      user = await this.prisma.user.findFirst({
+        where: {
+          email: {
+            equals: normalizedEmail,
+            mode: 'insensitive',
+          },
+        },
+        include: {
+          settings: true,
+          stats: true,
+        },
+      });
+
+      if (user) {
+        await this.prisma.socialAccount.create({
+          data: {
+            userId: user.id,
+            provider: profile.provider,
+            providerId: profile.providerId,
+            email: normalizedEmail,
+          },
+        });
+      }
+    }
+
+    // 3. Create new passwordless social account if no user matched
+    if (!user) {
+      const fallbackName =
+        profile.displayName?.trim() ||
+        (normalizedEmail ? normalizedEmail.split('@')[0] : undefined) ||
+        `${profile.provider === AuthProvider.GOOGLE ? 'Google' : 'Facebook'}_Player`;
+
+      user = await this.prisma.$transaction(async (tx) => {
+        return tx.user.create({
+          data: {
+            email: normalizedEmail || null,
+            emailVerified: !!normalizedEmail,
+            passwordHash: null,
+            displayName: fallbackName.slice(0, 30),
+            avatarUrl: profile.avatarUrl || null,
+            settings: {
+              create: {},
+            },
+            stats: {
+              create: {},
+            },
+            socialAccounts: {
+              create: {
+                provider: profile.provider,
+                providerId: profile.providerId,
+                email: normalizedEmail || null,
+              },
+            },
+          },
+          include: {
+            settings: true,
+            stats: true,
+          },
+        });
+      });
+    }
+
+    const tokens = await this.generateTokens(
+      user.id,
+      user.email,
+      user.phoneNumber,
+      user.displayName,
+    );
+    await this.saveRefreshToken(user.id, tokens.refreshToken);
+
+    const sanitizedUser = this.sanitizeUser(user);
+    return {
+      user: sanitizedUser,
+      tokens,
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+    };
+  }
+
+  /**
+   * Stage 1: Verifies Google ID token server-side via Google OAuth2Client.
+   */
+  async googleLogin(dto: GoogleLoginDto) {
+    const googleClientId = process.env.GOOGLE_WEB_CLIENT_ID;
+    if (!googleClientId) {
+      this.logger.error('GOOGLE_WEB_CLIENT_ID is not configured');
+      throw new UnauthorizedException('Google authentication is not configured');
+    }
+
+    let payload;
+    try {
+      const ticket = await this.googleClient.verifyIdToken({
+        idToken: dto.idToken,
+        audience: googleClientId,
+      });
+      payload = ticket.getPayload();
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.warn(`Google ID token verification failed: ${message}`);
+      throw new UnauthorizedException('Invalid or expired Google ID token');
+    }
+
+    const audMatches = Array.isArray(payload?.aud)
+      ? payload.aud.includes(googleClientId)
+      : payload?.aud === googleClientId;
+
+    if (!payload || !payload.sub || !audMatches) {
+      throw new UnauthorizedException('Invalid Google token claims or audience mismatch');
+    }
+
+    return this.handleSocialLogin({
+      provider: AuthProvider.GOOGLE,
+      providerId: payload.sub,
+      email: payload.email ?? null,
+      displayName: payload.name ?? null,
+      avatarUrl: payload.picture ?? null,
+    });
+  }
+
+  /**
+   * Stage 2: Verifies Facebook access token server-side via Meta Graph API debug_token & /me.
+   */
+  async facebookLogin(dto: FacebookLoginDto) {
+    const appId = process.env.FACEBOOK_APP_ID;
+    const appSecret = process.env.FACEBOOK_APP_SECRET;
+    if (!appId || !appSecret) {
+      this.logger.error('FACEBOOK_APP_ID or FACEBOOK_APP_SECRET is not configured');
+      throw new UnauthorizedException('Facebook authentication is not configured');
+    }
+
+    const appAccessToken = `${appId}|${appSecret}`;
+    const debugUrl = `https://graph.facebook.com/debug_token?input_token=${encodeURIComponent(dto.accessToken)}&access_token=${encodeURIComponent(appAccessToken)}`;
+
+    let debugData: any;
+    try {
+      const debugRes = await fetch(debugUrl);
+      if (!debugRes.ok) {
+        throw new Error(`Graph debug_token HTTP ${debugRes.status}`);
+      }
+      debugData = await debugRes.json();
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.warn(`Facebook debug_token call failed: ${message}`);
+      throw new UnauthorizedException('Invalid or expired Facebook access token');
+    }
+
+    if (!debugData?.data?.is_valid || String(debugData.data.app_id) !== String(appId)) {
+      throw new UnauthorizedException('Facebook access token is invalid or app ID mismatch');
+    }
+
+    const meUrl = `https://graph.facebook.com/me?fields=id,name,email,picture.type(large)&access_token=${encodeURIComponent(dto.accessToken)}`;
+    let meData: any;
+    try {
+      const meRes = await fetch(meUrl);
+      if (!meRes.ok) {
+        throw new Error(`Graph /me HTTP ${meRes.status}`);
+      }
+      meData = await meRes.json();
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.warn(`Facebook profile fetch failed: ${message}`);
+      throw new UnauthorizedException('Failed to retrieve verified Facebook profile');
+    }
+
+    if (!meData?.id) {
+      throw new UnauthorizedException('Facebook profile response missing user id');
+    }
+
+    return this.handleSocialLogin({
+      provider: AuthProvider.FACEBOOK,
+      providerId: String(meData.id),
+      email: meData.email ?? null,
+      displayName: meData.name ?? null,
+      avatarUrl: meData.picture?.data?.url ?? null,
+    });
   }
 
   async refreshTokens(dto: RefreshTokenDto) {

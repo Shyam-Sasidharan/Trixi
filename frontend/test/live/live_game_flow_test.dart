@@ -8,6 +8,7 @@ import '../../lib/features/game/presentation/widgets/score_sheet_modal.dart';
 import '../../lib/features/game/presentation/screens/game_table_screen.dart';
 import '../../lib/features/leaderboard/presentation/screens/leaderboard_screen.dart';
 import '../../lib/features/lobby/presentation/screens/create_room_screen.dart';
+import '../../lib/features/auth/presentation/screens/login_screen.dart';
 
 void main() {
   group('Seat Rotation & Normalization Logic', () {
@@ -250,6 +251,31 @@ void main() {
 
       expect(find.text('+25'), findsOneWidget);
       expect(find.text('-50'), findsOneWidget);
+    });
+
+    testWidgets('LoginScreen displays Google and Facebook buttons and excludes Apple button', (tester) async {
+      bool googleTapped = false;
+      bool facebookTapped = false;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: LoginScreen(
+            onGoogleSignIn: () async => googleTapped = true,
+            onFacebookSignIn: () async => facebookTapped = true,
+          ),
+        ),
+      );
+
+      expect(find.byKey(const Key('google_sign_in_btn')), findsOneWidget);
+      expect(find.byKey(const Key('facebook_sign_in_btn')), findsOneWidget);
+      expect(find.textContaining('Apple'), findsNothing);
+
+      await tester.tap(find.byKey(const Key('google_sign_in_btn')));
+      await tester.tap(find.byKey(const Key('facebook_sign_in_btn')));
+      await tester.pump();
+
+      expect(googleTapped, isTrue);
+      expect(facebookTapped, isTrue);
     });
   });
 }
