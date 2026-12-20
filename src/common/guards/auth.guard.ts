@@ -37,8 +37,12 @@ export class AuthGuard implements CanActivate {
     }
 
     try {
-      const secret = process.env.JWT_SECRET || 'trix-secret-key-change-in-production';
-      const payload = await this.jwtService.verifyAsync<JwtPayload>(token, { secret });
+      const secret = process.env.JWT_SECRET;
+      if (!secret && process.env.NODE_ENV === 'production') {
+        throw new Error('JWT_SECRET must be configured in production');
+      }
+      const resolvedSecret = secret || 'trix-secret-key-change-in-production';
+      const payload = await this.jwtService.verifyAsync<JwtPayload>(token, { secret: resolvedSecret });
       request.user = payload;
       request.token = token;
       return true;

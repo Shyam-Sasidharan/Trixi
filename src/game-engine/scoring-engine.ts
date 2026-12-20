@@ -168,7 +168,8 @@ export class ScoringEngine {
     return {
       scores,
       breakdown,
-      isSweepRollback: sweep.isSweep,
+      // Only roll back/replay Diamonds when DIAMONDS is actually an active contract
+      isSweepRollback: sweep.isSweep && hasDiamonds,
       sweeperSeat: sweep.sweeperSeat,
     };
   }

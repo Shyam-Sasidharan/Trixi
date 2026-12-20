@@ -114,7 +114,7 @@ IO.Socket createTrixSocket(String baseUrl, String jwtToken) {
 }
 ```
 
-If the token is invalid or expired, the socket connection will be refused with an `UnauthorizedException`.
+If a token is provided and is invalid or expired, the server emits `unauthorized` (`{ "code": "UNAUTHORIZED", "message": "Invalid or expired authentication token" }`) and immediately disconnects the socket (`client.disconnect(true)`). Tokenless connections receive a server-generated `guest-<uuid>` identity (query-supplied `userId` values are ignored).
 
 ---
 
@@ -382,6 +382,48 @@ Infrastructure liveness and readiness probe for load balancers and clients.
 
 ---
 
+### 3.5 Room Invite Validation & App Association Routes (`/rooms`, `/invite`, `/.well-known`)
+
+#### `GET /rooms/validate/:code` | `GET /rooms/:code/validate` | `GET /rooms/:code` | `GET /invite/:code`
+Validates a room ID or 6-character invite code before attempting `join_room`. Never returns a route-level 404 for unknown/expired rooms.
+
+- **Valid Room Response (`200 OK`):**
+```json
+{
+  "exists": true,
+  "valid": true,
+  "roomId": "529db712-4f32-4781-a6ef-32b4b45ce728",
+  "roomCode": "TRX748",
+  "name": "Friday Night Trix",
+  "status": "WAITING",
+  "gameMode": "SOLO",
+  "kingdomType": "FREE_MERCY",
+  "turnTime": 20,
+  "isPrivate": true,
+  "requiresPassword": true,
+  "allowBots": false,
+  "playerCount": 1,
+  "maxPlayers": 4,
+  "isFull": false,
+  "canJoin": true
+}
+```
+
+- **Unknown / Expired / Finished Room Response (`200 OK`):**
+```json
+{
+  "exists": false,
+  "valid": false,
+  "roomCode": "UNKNOWN",
+  "message": "Room not found or expired"
+}
+```
+
+#### `GET /.well-known/assetlinks.json` & `GET /.well-known/apple-app-site-association`
+App link verification endpoints for Android App Links and iOS Universal Links deep-linking (`/invite/*`, `/rooms/*`).
+
+---
+
 ## 4. Socket.IO Client $\rightarrow$ Server Events (Inbound Commands)
 
 All client commands support an optional `actionId` UUID string. If a packet is retransmitted due to network jitter, the backend returns the cached result without re-executing state transitions.
@@ -422,17 +464,15 @@ Joins a specific room via `roomId` or 6-character `roomCode`.
 - **Payload:**
 ```json
 {
-  "roomId": "room_529db712-4f32-4781-a6ef-32b4b45ce728",
-  "password": "secretPassword123",
-  "actionId": "f2a8c190-33d1-4191-884b-01298457ef02"
+  "roomIdOrCode": "TRX748",
+  "password": "secretPassword123"
 }
 ```
 - **Acknowledgment Callback:**
 ```json
 {
   "success": true,
-  "roomId": "room_529db712-4f32-4781-a6ef-32b4b45ce728",
-  "roomCode": "TRX-7482",
+  "roomId": "529db712-4f32-4781-a6ef-32b4b45ce728",
   "seat": 1,
   "matchStarted": false
 }
@@ -441,7 +481,7 @@ Joins a specific room via `roomId` or 6-character `roomCode`.
 ---
 
 ### 4.3 `quick_play`
-Instant matchmaking. Searches for an existing public room with open seats; if none exists, spawns a new public room immediately.
+Instant matchmaking. Searches for an existing public room matching `gameMode`, `kingdomType`, `allowBots`, and `turnTime`; if none exists, spawns a new public room with those settings. Supported `turnTime` values are `10`, `20`, `30`, and `40` (defaults to `20`).
 
 - **Payload:**
 ```json
@@ -449,7 +489,7 @@ Instant matchmaking. Searches for an existing public room with open seats; if no
   "gameMode": "SOLO",
   "kingdomType": "FREE_MERCY",
   "allowBots": true,
-  "actionId": "c9284fa0-84a1-4770-983b-31294857ee03"
+  "turnTime": 20
 }
 ```
 - **Acknowledgment Callback:**
@@ -457,8 +497,9 @@ Instant matchmaking. Searches for an existing public room with open seats; if no
 {
   "success": true,
   "status": "MATCHED",
-  "roomId": "room_39bfa811-12c8-477a-b5e1-883a992cb1f2",
-  "roomCode": "TRX-1934",
+  "roomId": "39bfa811-12c8-477a-b5e1-883a992cb1f2",
+  "roomCode": "TRX193",
+  "turnTime": 20,
   "seat": 2,
   "matchStarted": false
 }
@@ -489,20 +530,22 @@ Enters the ranked competitive matchmaking pool.
 ---
 
 ### 4.5 `leave_queue`
-Cancels competitive matchmaking search.
+Cancels matchmaking search and leaves any `WAITING` lobby without affecting active `IN_PROGRESS` seats.
 
-- **Payload:**
-```json
-{
-  "queueId": "q_77491",
-  "actionId": "b2c3d4e5-f6a7-8901-bcde-f12345678901"
-}
-```
-- **Acknowledgment Callback:**
+- **Payload:** `{}` (empty)
+- **Acknowledgment Callback (Success):**
 ```json
 {
   "success": true,
-  "status": "LEFT"
+  "message": "Queue left successfully"
+}
+```
+- **Acknowledgment Callback (Blocked when already in an active match):**
+```json
+{
+  "success": false,
+  "code": "MATCH_IN_PROGRESS",
+  "message": "Cannot leave queue while an active match is in progress"
 }
 ```
 
@@ -759,6 +802,7 @@ Emitted individually to each socket seat. Opponents' hidden hands are completely
   "kingdomOwnerSeat": 1,
   "currentTurnSeat": 0,
   "activeContracts": ["QUEENS"],
+  "consumedContracts": ["DIAMONDS"],
   "kingdomType": "FREE_MERCY",
   "gameMode": "SOLO",
   "turnTimeLimit": 20,
@@ -813,6 +857,20 @@ Emitted individually to each socket seat. Opponents' hidden hands are completely
   "currentTrick": [
     { "seat": 1, "card": { "id": "HEARTS_8", "suit": "HEARTS", "rank": "8", "power": 8 } }
   ],
+  "trickHistory": [
+    {
+      "winnerSeat": 1,
+      "cards": [
+        { "seat": 1, "card": { "id": "CLUBS_Q", "suit": "CLUBS", "rank": "Q", "power": 12 } }
+      ]
+    }
+  ],
+  "capturedSummaryBySeat": {
+    "0": { "tricksWon": 0, "capturedQueens": [], "hasKingOfHearts": false, "diamondsCount": 0, "capturedPenaltyCards": [] },
+    "1": { "tricksWon": 1, "capturedQueens": [{ "id": "CLUBS_Q", "suit": "CLUBS", "rank": "Q", "power": 12 }], "hasKingOfHearts": false, "diamondsCount": 0, "capturedPenaltyCards": [{ "id": "CLUBS_Q", "suit": "CLUBS", "rank": "Q", "power": 12 }] },
+    "2": { "tricksWon": 0, "capturedQueens": [], "hasKingOfHearts": false, "diamondsCount": 0, "capturedPenaltyCards": [] },
+    "3": { "tricksWon": 0, "capturedQueens": [], "hasKingOfHearts": false, "diamondsCount": 0, "capturedPenaltyCards": [] }
+  },
   "trixColumns": {
     "HEARTS": { "isOpen": false, "minRank": null, "maxRank": null, "cards": [] },
     "DIAMONDS": { "isOpen": false, "minRank": null, "maxRank": null, "cards": [] },
@@ -977,10 +1035,10 @@ Emitted during `TRIX_PLAY` whenever any player places a card leaving exactly 1 c
 
 ---
 
-### 5.12 `auto_played` & `auto_passed`
-Emitted when a player's 20-second turn timer expires and the backend performs an automatic fallback move.
+### 5.12 `auto_played`, `player_passed` & `auto_passed`
+Emitted when a turn timeout auto-plays/auto-passes, or when a player manually emits `pass_trix` with zero legal moves in `TRIX_PLAY`.
 
-- **`auto_played` (Trick or Trix play):**
+- **`auto_played` (Trick or Trix timeout auto-play):**
 ```json
 {
   "roomId": "room_39bfa811-12c8-477a-b5e1-883a992cb1f2",
@@ -993,11 +1051,24 @@ Emitted when a player's 20-second turn timer expires and the backend performs an
 }
 ```
 
-- **`auto_passed` (Trix pass):**
+- **`player_passed` (Manual Trix pass):**
 ```json
 {
   "roomId": "room_39bfa811-12c8-477a-b5e1-883a992cb1f2",
   "seat": 3,
+  "isAutoPass": false,
+  "turnId": 16,
+  "stateVersion": 31,
+  "roomSequence": 60
+}
+```
+
+- **`auto_passed` (Timeout Trix pass):**
+```json
+{
+  "roomId": "room_39bfa811-12c8-477a-b5e1-883a992cb1f2",
+  "seat": 3,
+  "isAutoPass": true,
   "turnId": 16,
   "stateVersion": 31,
   "roomSequence": 60
@@ -1252,14 +1323,15 @@ When a command fails, the server acknowledgment returns `{ "success": false, "co
 
 | Error Code | HTTP / WS Origin | Cause | Client Action |
 | :--- | :--- | :--- | :--- |
+| `UNAUTHORIZED` | Socket Handshake | Invalid/expired JWT token during connection | Clear stored token and redirect to login |
 | `ROOM_NOT_FOUND` | `join_room`, `reconnect_game` | Invalid room ID or room destroyed | Return to lobby; prompt user to create or find room |
 | `ROOM_FULL` | `join_room` | Room already contains 4 players | Show dialog: *"Room is full (4/4 players)"* |
-| `MATCH_IN_PROGRESS` | `join_room` | Room has already started and cannot accept new entrants | Prevent entry; offer Quick Play |
+| `MATCH_IN_PROGRESS` | `join_room`, `leave_queue` | Room is active (`IN_PROGRESS`); cannot join as new player or drop active seat via `leave_queue` | Keep active match state intact or return to table |
 | `INVALID_PASSWORD` | `join_room` | Password does not match private room hash | Prompt user to re-enter room password |
 | `UNAUTHORIZED_ROOM` | Inbound game commands | Socket is not registered to this room or seat | Emit `reconnect_game` or return to lobby |
 | `NOT_YOUR_TURN` | `play_card`, `pass_trix` | Player submitted move out of turn or with stale `turnId` | Suppress action; wait for `game_state` or `timer_tick` |
 | `ACTION_IN_PROGRESS` | `play_card` | Previous card play is still resolving | Drop duplicate tap; await socket acknowledgment |
-| `INVALID_PLAY` | `play_card` | Card violates Trix rules (didn't follow suit, broke hearts early, etc.) | Shake card animation; show toast with `message` |
+| `INVALID_PLAY` | `play_card` | Card violates Trix rules (not in hand, didn't follow suit, unbroken Diamonds in Free Mercy, invalid Trix column card) | Shake card animation; show toast with `message` |
 | `CANNOT_PASS` | `pass_trix` | Player attempted to pass while holding valid playable card | Keep pass button disabled; highlight playable cards |
 | `NOT_KINGDOM_OWNER` | `select_contract` | Non-owner attempted to select contract | Hide contract selector UI for non-owner seats |
 | `CONTRACT_ALREADY_USED` | `select_contract` | Contract was already played in this kingdom | Disable used contract buttons in kingdom wheel |

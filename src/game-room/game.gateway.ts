@@ -25,7 +25,8 @@ import { GameRoomService, ActiveGameRoom, ActivePlayer } from './services/game-r
 import { RoomTimerService, TimerTickEvent } from './services/room-timer.service.js';
 import { PlayerViewSerializer, PlayerSeatInfo } from './serializers/player-view.serializer.js';
 import { ALL_CONTRACTS, ContractType, GameMode, KingdomType } from '../game-engine/types/contract.types.js';
-import { Card } from '../game-engine/types/card.types.js';
+import { Card, RANK_POWERS } from '../game-engine/types/card.types.js';
+import { randomUUID } from 'crypto';
 import { TrickEngine } from '../game-engine/trick-engine.js';
 import { TrixContract } from '../game-engine/contracts/trix.contract.js';
 import { BotActionService } from '../bot/bot-action.service.js';
@@ -151,11 +152,20 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     rooms.add(roomId);
   }
 
-  public leaveAllRoomsForSocket(client: Socket, userId?: string, keepRoomId?: string): void {
+  public leaveAllRoomsForSocket(
+    client: Socket,
+    userId?: string,
+    keepRoomId?: string,
+    onlyWaiting: boolean = false,
+  ): void {
     const rooms = this.socketToRooms.get(client.id);
     if (rooms) {
-      for (const rId of rooms) {
+      for (const rId of Array.from(rooms)) {
         if (keepRoomId && (rId === keepRoomId || rId.toUpperCase() === keepRoomId.toUpperCase())) continue;
+        const trackedRoom = this.gameRoomService.getRoom(rId);
+        if (onlyWaiting && trackedRoom && trackedRoom.status !== 'WAITING') {
+          continue;
+        }
         client.leave(rId);
         if (userId) {
           this.gameRoomService.leaveRoom(userId, rId);
@@ -168,7 +178,11 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     }
 
     const mapping = this.gameRoomService.findRoomBySocketId(client.id);
-    if (mapping && (!keepRoomId || (mapping.room.roomId !== keepRoomId && mapping.room.roomCode !== keepRoomId.toUpperCase()))) {
+    if (
+      mapping &&
+      (!onlyWaiting || mapping.room.status === 'WAITING') &&
+      (!keepRoomId || (mapping.room.roomId !== keepRoomId && mapping.room.roomCode !== keepRoomId.toUpperCase()))
+    ) {
       client.leave(mapping.room.roomId);
       if (userId) {
         this.gameRoomService.leaveRoom(userId, mapping.room.roomId);
@@ -273,27 +287,41 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     }
   }
 
+  private getJwtSecret(): string {
+    const envSecret = process.env.JWT_SECRET;
+    if (!envSecret && process.env.NODE_ENV === 'production') {
+      throw new Error('JWT_SECRET must be configured in production');
+    }
+    return envSecret || 'trix-secret-key-change-in-production';
+  }
+
   /**
    * Validates JWT token from handshake auth or headers, attaching user to socket.
+   * Rejects invalid tokens and always generates guest IDs server-side (BE-5).
    */
   async handleConnection(client: Socket) {
     try {
       const authHeader =
-        client.handshake.auth?.token ||
-        client.handshake.headers?.authorization;
+        client.handshake?.auth?.token ||
+        client.handshake?.headers?.authorization;
 
       let token: string | undefined;
-      if (typeof authHeader === 'string') {
+      if (typeof authHeader === 'string' && authHeader.trim().length > 0) {
         token = authHeader.startsWith('Bearer ')
-          ? authHeader.slice(7)
-          : authHeader;
+          ? authHeader.slice(7).trim()
+          : authHeader.trim();
       }
 
-      if (token && this.jwtService) {
-        const secret =
-          process.env.JWT_SECRET || 'trix-secret-key-change-in-production';
+      if (token) {
+        if (!this.jwtService) {
+          throw new UnauthorizedException('JWT verification service unavailable');
+        }
+        const secret = this.getJwtSecret();
         const payload = await this.jwtService.verifyAsync(token, { secret });
-        const verifiedUserId = payload.sub || payload.id;
+        const verifiedUserId = payload?.sub || payload?.id;
+        if (!verifiedUserId) {
+          throw new UnauthorizedException('Token missing subject claim');
+        }
         client.data.user = {
           id: verifiedUserId,
           email: payload.email || `${payload.phoneNumber || verifiedUserId}@trix.local`,
@@ -306,15 +334,13 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
         client.data.userId = verifiedUserId;
         client.data.isAuthenticated = true;
       } else {
-        // Fallback for tests or guest socket connections (Issue BE-5 Security Guard)
-        let guestId = client.handshake.query?.userId as string;
-        if (!guestId || (!guestId.startsWith('guest-') && process.env.NODE_ENV === 'production')) {
-          guestId = client.data?.user?.id || `guest-${client.id.slice(0, 6)}`;
-        }
+        // Guest socket: always generate guest ID server-side; never trust query-supplied userId (BE-5)
+        const guestId = client.data?.user?.id || `guest-${randomUUID()}`;
         const guestName =
-          (client.handshake.query?.displayName as string) ||
+          (typeof client.handshake?.query?.displayName === 'string' &&
+            client.handshake.query.displayName.trim().slice(0, 32)) ||
           client.data?.user?.displayName ||
-          `Guest ${client.id.slice(0, 4)}`;
+          `Guest ${guestId.slice(-4).toUpperCase()}`;
         if (!client.data.user) {
           client.data.user = {
             id: guestId,
@@ -328,16 +354,12 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
 
       this.logger.log(`Socket connected: ${client.id} [User: ${client.data.user.displayName}]`);
     } catch (err: any) {
-      this.logger.warn(`Auth handshake failed for socket ${client.id}: ${err.message}`);
-      // Assign fallback guest rather than dropping immediately
-      const guestId = client.data?.user?.id || `guest-${client.id.slice(0, 6)}`;
-      client.data.user = client.data?.user || ({
-        id: guestId,
-        email: `${guestId}@trix.local`,
-        displayName: `Guest ${client.id.slice(0, 4)}`,
-      } as SocketUser);
-      client.data.userId = client.data.user.id;
-      client.data.isAuthenticated = false;
+      this.logger.warn(`Auth handshake rejected for socket ${client.id}: ${err.message}`);
+      client.emit?.('unauthorized', {
+        code: 'UNAUTHORIZED',
+        message: 'Invalid or expired authentication token',
+      });
+      client.disconnect?.(true);
     }
   }
 
@@ -539,19 +561,29 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
   @SubscribeMessage('quick_play')
   async handleQuickPlay(
     @ConnectedSocket() client: Socket,
-    @MessageBody() data?: { gameMode?: GameMode; kingdomType?: KingdomType; allowBots?: boolean },
+    @MessageBody() data?: { gameMode?: GameMode; kingdomType?: KingdomType; allowBots?: boolean; turnTime?: number },
   ) {
     try {
       const user = this.getUserFromSocket(client);
       const gameMode = data?.gameMode || 'SOLO';
       const kingdomType = data?.kingdomType || 'FREE_MERCY';
       const allowBots = data?.allowBots ?? true;
+      const requestedTurnTime =
+        data?.turnTime !== undefined && [10, 20, 30, 40].includes(Number(data.turnTime))
+          ? Number(data.turnTime)
+          : undefined;
+      const turnTime = requestedTurnTime ?? 20;
 
       // Leave any old room channel
       this.leaveAllRoomsForSocket(client, user.id);
 
-      // 1. Check for an open, non-private waiting room matching gameMode, kingdomType, and allowBots
-      const existingRoom = this.gameRoomService.findWaitingPublicRoom(gameMode, kingdomType, allowBots);
+      // 1. Check for an open, non-private waiting room matching criteria (including turnTime if specified - BE-15)
+      const existingRoom = this.gameRoomService.findWaitingPublicRoom(
+        gameMode,
+        kingdomType,
+        allowBots,
+        turnTime,
+      );
       if (existingRoom) {
         const result = this.gameRoomService.joinRoom(user, client.id, existingRoom.roomId);
         this.trackSocketRoom(client, existingRoom.roomId);
@@ -564,6 +596,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
           status: 'MATCHED',
           roomId: existingRoom.roomId,
           roomCode: existingRoom.roomCode,
+          turnTime: existingRoom.turnTime,
           seat: result.seat,
           matchStarted: result.matchStarted,
         };
@@ -574,7 +607,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
         name: `${user.displayName}'s Room`,
         gameMode,
         kingdomType,
-        turnTime: 20,
+        turnTime,
         isPrivate: false,
         allowBots,
       });
@@ -587,6 +620,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
         status: 'QUEUED',
         roomId: room.roomId,
         roomCode: room.roomCode,
+        turnTime: room.turnTime,
         seat: 0,
         matchStarted: false,
       };
@@ -654,16 +688,49 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       }
 
       const mapping = this.gameRoomService.findRoomBySocketId(client.id);
-      if (mapping && mapping.room.status === 'WAITING') {
-        if (this.botFillService) {
-          this.botFillService.cancelBackfill(mapping.room.roomId);
-        }
-        this.gameRoomService.leaveRoom(user.id, mapping.room.roomId);
-        client.leave(mapping.room.roomId);
-        this.broadcastRoomUpdated(mapping.room.roomId);
+      if (mapping && mapping.room.status !== 'WAITING') {
+        // BE-9: Never delete an active match seat on leave_queue
+        return {
+          success: false,
+          code: 'MATCH_IN_PROGRESS',
+          message: 'Cannot leave queue while an active match is in progress',
+        };
       }
 
-      this.leaveAllRoomsForSocket(client, user.id);
+      if (mapping && mapping.room.status === 'WAITING') {
+        const leftRoomId = mapping.room.roomId;
+        const leftSeat = mapping.seat;
+        this.gameRoomService.leaveRoom(user.id, leftRoomId);
+        client.leave(leftRoomId);
+        this.socketToRooms.get(client.id)?.delete(leftRoomId);
+
+        const remainingRoom = this.gameRoomService.getRoom(leftRoomId);
+        if (remainingRoom) {
+          const remainingHumans = remainingRoom.players.filter((p) => p !== null && !p.isBot);
+          if (remainingHumans.length === 0) {
+            // BE-3: Cancel backfill & clean up abandoned waiting room when zero humans remain
+            this.botFillService?.cancelBackfill(leftRoomId);
+            this.gameRoomService.destroyRoom(leftRoomId);
+          } else {
+            this.server?.to(leftRoomId).emit('player_left', {
+              roomId: leftRoomId,
+              seat: leftSeat,
+              userId: user.id,
+              roomSequence: ++remainingRoom.roomSequence,
+            });
+            this.broadcastRoomUpdated(leftRoomId);
+            // BE-3: Preserve/reschedule bot backfill for remaining humans
+            if (!remainingRoom.isPrivate && remainingRoom.allowBots) {
+              this.botFillService?.scheduleBackfill(remainingRoom, {
+                backfillDelayMs: 6000,
+                staggerDelayMs: 6000,
+              });
+            }
+          }
+        }
+      }
+
+      this.leaveAllRoomsForSocket(client, user.id, undefined, true);
 
       return { success: true, message: 'Queue left successfully' };
     } catch (err: any) {
@@ -682,7 +749,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       ? this.gameRoomService.getRoom(data.roomId)
       : this.gameRoomService.findRoomByUserId(user.id);
 
-    if (!room) {
+    if (!room || room.status === 'FINISHED' || room.status === 'CANCELLED') {
       return { success: false, restored: false, message: 'No active match found for user' };
     }
 
@@ -723,13 +790,14 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
         };
       }
 
+      const snapshotSequence = ++room.roomSequence;
       const snapshot = PlayerViewSerializer.serialize(state, result.seat, room.roomId, {
         turnTimeLimit: room.turnTime,
         seatsInfo,
         turnId: room.turnId,
         stateVersion: room.stateVersion,
         turnDeadlineTimestamp: room.turnDeadlineTimestamp,
-        roomSequence: room.roomSequence,
+        roomSequence: snapshotSequence,
         serverTime: Date.now(),
         deadlineAt: room.turnDeadlineTimestamp,
       });
@@ -830,8 +898,16 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
           stateVersion: room.stateVersion,
           roomSequence: ++room.roomSequence,
         });
+        // BE-20: Restart the 15-second selection timer after call-off & redeal
+        room.turnDeadlineTimestamp = null;
+        this.startRoomTurnTimer(room);
         this.broadcastMaskedState(room.roomId);
-        return { success: true, isCalledOff: true, reason: callOff.reason };
+        return {
+          success: true,
+          isCalledOff: true,
+          reason: callOff.reason,
+          deadlineAt: room.turnDeadlineTimestamp,
+        };
       }
 
       const updatedState = room.engine.getState();
@@ -917,11 +993,12 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       return { success: false, code: 'UNAUTHORIZED_ROOM', message: 'Unauthorized room or seat' };
     }
 
-    let card = data.card;
-    if (!card && data.cardId && mapping.room.engine) {
-      const hand = mapping.room.engine.getState().hands[mapping.seat] || [];
-      card = hand.find((c) => c.id === data.cardId || `${c.suit}_${c.rank}` === data.cardId);
-    }
+    const hand = mapping.room.engine?.getState().hands[mapping.seat] || [];
+    // Resolve strictly from server-owned hand (BE-4)
+    const card = hand.find((c) =>
+      (data.card && c.suit === data.card.suit && c.rank === data.card.rank) ||
+      (data.cardId && (c.id === data.cardId || `${c.suit}_${c.rank}` === data.cardId)),
+    );
     if (!card) {
       return { success: false, message: 'Card not specified or not in hand' };
     }
@@ -979,6 +1056,36 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     }
   }
 
+  private recordSuccessfulAction(room: ActiveGameRoom, seat: number, actionId: string | undefined, payload: Record<string, any>): void {
+    if (!actionId) return;
+    if (!room.processedActionIds) room.processedActionIds = new Map();
+    if (room.processedActionIds.size >= 50) {
+      const oldest = room.processedActionIds.keys().next().value;
+      if (oldest) room.processedActionIds.delete(oldest);
+    }
+    room.processedActionIds.set(actionId, payload);
+
+    const seatActions = room.actionHistory.get(seat) || [];
+    if (!seatActions.includes(actionId)) {
+      seatActions.push(actionId);
+      if (seatActions.length > 10) {
+        seatActions.shift();
+      }
+      room.actionHistory.set(seat, seatActions);
+    }
+  }
+
+  private recordRejectedAction<T extends Record<string, any>>(room: ActiveGameRoom, actionId: string | undefined, rejection: T): T {
+    if (!actionId) return rejection;
+    if (!room.rejectedActionIds) room.rejectedActionIds = new Map();
+    if (room.rejectedActionIds.size >= 50) {
+      const oldest = room.rejectedActionIds.keys().next().value;
+      if (oldest) room.rejectedActionIds.delete(oldest);
+    }
+    room.rejectedActionIds.set(actionId, rejection);
+    return rejection;
+  }
+
   @SubscribeMessage('play_card')
   handlePlayCard(
     @ConnectedSocket() client: Socket,
@@ -1027,8 +1134,16 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
 
     room.isProcessingAction = true;
     try {
-      // Idempotency check: LRU map and per-seat action history
+      // Idempotency check: check rejected actions first, then processed successful actions (BE-19)
       if (options?.actionId) {
+        if (room.rejectedActionIds?.has(options.actionId)) {
+          return {
+            ...room.rejectedActionIds.get(options.actionId),
+            duplicate: true,
+            actionId: options.actionId,
+          };
+        }
+
         if (!room.processedActionIds) room.processedActionIds = new Map();
         if (room.processedActionIds.has(options.actionId)) {
           this.logger.log(
@@ -1065,68 +1180,76 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
 
       // Sequence versioning check: reject stale turn actions
       if (options?.turnId !== undefined && options.turnId !== room.turnId) {
-        return {
+        return this.recordRejectedAction(room, options?.actionId, {
           success: false,
           code: 'NOT_YOUR_TURN',
           message: `Stale turn. Current turnId: ${room.turnId}, received: ${options.turnId}`,
           currentTurn: state.currentTurnSeat,
           turnId: room.turnId,
           version: room.stateVersion,
-        };
+        });
       }
 
       // Turn check
       if (state.currentTurnSeat !== seat) {
-        return {
+        return this.recordRejectedAction(room, options?.actionId, {
           success: false,
           code: 'NOT_YOUR_TURN',
           message: `Not your turn. Current turn: Seat ${state.currentTurnSeat}`,
           currentTurn: state.currentTurnSeat,
           turnId: room.turnId,
           version: room.stateVersion,
-        };
-      }
-
-      // Record actionId in seat's cache (keep last 10)
-      if (options?.actionId) {
-        const seatActions = room.actionHistory.get(seat) || [];
-        seatActions.push(options.actionId);
-        if (seatActions.length > 10) {
-          seatActions.shift();
-        }
-        room.actionHistory.set(seat, seatActions);
+        });
       }
 
       this.logger.log(
         `[ACTION_RECEIVED] Room: ${roomId}, Turn: ${room.turnId}, Version: ${room.stateVersion}, Action: play_card, Seat: ${seat}`,
       );
 
+      // Resolve authoritative card strictly from server-owned hand before validation (BE-4)
+      const hand = state.hands[seat] || [];
+      const ownedCard = hand.find(
+        (c) => (c.suit === card?.suit && c.rank === card?.rank) || (card?.id && c.id === card.id),
+      );
+      if (!ownedCard) {
+        return this.recordRejectedAction(room, options?.actionId, {
+          success: false,
+          code: 'INVALID_PLAY',
+          message: 'Card is not in player hand',
+        });
+      }
+      const serverCard: Card = {
+        id: ownedCard.id || `${ownedCard.suit}_${ownedCard.rank}`,
+        suit: ownedCard.suit,
+        rank: ownedCard.rank,
+        power: RANK_POWERS[ownedCard.rank],
+      };
+
       if (state.currentPhase === 'TRICK_PLAY') {
         // Synchronous validation using TrickEngine.validatePlay
-        const hand = state.hands[seat];
         const validation = TrickEngine.validatePlay(
           hand,
-          card,
+          serverCard,
           state.currentTrick,
           state.brokenSuits,
           state.activeContracts,
           state.kingdomType,
         );
         if (!validation.valid) {
-          return {
+          return this.recordRejectedAction(room, options?.actionId, {
             success: false,
             code: 'INVALID_PLAY',
             message: validation.reason || 'Illegal card play',
-          };
+          });
         }
 
         const validateDuration = Date.now() - actionStart;
         this.logger.log(
-          `[VALIDATED] Room: ${roomId}, Turn: ${room.turnId}, Version: ${room.stateVersion}, Duration: ${validateDuration}ms, Card: ${card.rank}${card.suit}`,
+          `[VALIDATED] Room: ${roomId}, Turn: ${room.turnId}, Version: ${room.stateVersion}, Duration: ${validateDuration}ms, Card: ${serverCard.rank}${serverCard.suit}`,
         );
 
         // Update authoritative state immediately
-        const result = this.gameRoomService.playCard(room.roomId, seat, card) as {
+        const result = this.gameRoomService.playCard(room.roomId, seat, serverCard) as {
           trickCompleted: boolean;
           trickWinner?: number;
           contractEnded?: boolean;
@@ -1136,19 +1259,14 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
         };
         room.stateVersion++;
 
-        if (options?.actionId) {
-          if (room.processedActionIds.size >= 50) {
-            const oldest = room.processedActionIds.keys().next().value;
-            if (oldest) room.processedActionIds.delete(oldest);
-          }
-          room.processedActionIds.set(options.actionId, { card, seat });
-        }
+        // BE-19: Only record actionId after successful state mutation
+        this.recordSuccessfulAction(room, seat, options?.actionId, { card: serverCard, seat });
 
         if (options?.isAutoPlay) {
           this.server.to(room.roomId).emit('auto_played', {
             roomId: room.roomId,
             seat,
-            card,
+            card: serverCard,
             phase: 'TRICK_PLAY',
             turnId: room.turnId,
             stateVersion: room.stateVersion,
@@ -1198,153 +1316,156 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
             this.broadcastMaskedState(room.roomId);
           }, 1500);
 
-          return {
-            success: true,
-            card,
-            actionId: options?.actionId,
-            roomSequence: room.roomSequence,
-            version: room.stateVersion,
-            turnId: room.turnId,
-            result,
-          };
-        } else {
-          // Pass turn to next player in trick
-          room.turnId++;
-          this.startRoomTurnTimer(room);
-
-          // Release action lock before broadcasting state
-          room.isProcessingAction = false;
-
-          this.broadcastMaskedState(room.roomId);
-          return {
-            success: true,
-            card,
-            actionId: options?.actionId,
-            roomSequence: room.roomSequence,
-            version: room.stateVersion,
-            turnId: room.turnId,
-            result,
-          };
-        }
-      }
-
-      if (state.currentPhase === 'TRIX_PLAY') {
-        const hand = state.hands[seat];
-        const validation = TrixContract.validatePlay(card, hand, state.trixColumns);
-        if (!validation.valid) {
-          return {
-            success: false,
-            code: 'INVALID_PLAY',
-            message: validation.reason || 'Illegal Trix card play',
-          };
-        }
-
-        const validateDuration = Date.now() - actionStart;
-        this.logger.log(
-          `[VALIDATED] Room: ${roomId}, Turn: ${room.turnId}, Version: ${room.stateVersion}, Duration: ${validateDuration}ms, Card: ${card.rank}${card.suit}`,
-        );
-
-        const result = this.gameRoomService.playCard(room.roomId, seat, card) as {
-          finishedOrder: number[];
-          isContractOver: boolean;
-          scores?: Record<number, number>;
-        };
-        room.stateVersion++;
-
-        if (options?.actionId) {
-          if (room.processedActionIds.size >= 50) {
-            const oldest = room.processedActionIds.keys().next().value;
-            if (oldest) room.processedActionIds.delete(oldest);
-          }
-          room.processedActionIds.set(options.actionId, { card, seat });
-        }
-
-        if (options?.isAutoPlay) {
-          this.server.to(room.roomId).emit('auto_played', {
-            roomId: room.roomId,
-            seat,
-            card,
-            phase: 'TRIX_PLAY',
-            turnId: room.turnId,
-            stateVersion: room.stateVersion,
-            roomSequence: ++room.roomSequence,
-          });
-        }
-
-        const remainingCards = room.engine.getState().hands[seat].length;
-        if (remainingCards === 1) {
-          this.server.to(room.roomId).emit('one_card_alert', {
-            roomId: room.roomId,
-            seat,
-            remainingCards: 1,
-            turnId: room.turnId,
-            stateVersion: room.stateVersion,
-            roomSequence: ++room.roomSequence,
-          });
-          this.server.to(room.roomId).emit('one_card_announcement', {
-            roomId: room.roomId,
-            seat,
-            remainingCards: 1,
-            turnId: room.turnId,
-            stateVersion: room.stateVersion,
-            roomSequence: ++room.roomSequence,
-          });
-        }
-
-        let contractOver = result.isContractOver;
-        let finalScores = result.scores;
-        let finalOrder = result.finishedOrder;
-
-        if (!contractOver && this.gameRoomService.areAllHumansFinishedTrix(room)) {
-          this.roomTimerService.stopTimer(room.roomId);
-          const botAction = this.getBotActionService();
-          const ffResult = botAction
-            ? botAction.fastForwardTrixBots(room.roomId)
-            : this.gameRoomService.fastForwardTrixFallback(room.roomId);
-          if (ffResult) {
-            contractOver = ffResult.isContractOver;
-            finalScores = ffResult.scores ?? finalScores;
-            finalOrder = ffResult.finishedOrder ?? finalOrder;
-          }
-        }
-
-        if (contractOver) {
-          this.handleContractEnd(room, finalScores, finalOrder);
-          // Release action lock before any final state emit
-          room.isProcessingAction = false;
-          if (room.engine.getState().currentPhase === 'GAME_OVER') {
-            this.broadcastMaskedState(room.roomId);
-          }
-        } else {
-          room.turnId++;
-          this.startRoomTurnTimer(room);
-          // Release action lock before broadcasting state
-          room.isProcessingAction = false;
-          this.broadcastMaskedState(room.roomId);
-        }
-
         return {
           success: true,
-          card,
+          card: serverCard,
           actionId: options?.actionId,
           roomSequence: room.roomSequence,
           version: room.stateVersion,
           turnId: room.turnId,
-          result: {
-            ...result,
-            isContractOver: contractOver,
-            scores: finalScores ?? result.scores,
-            finishedOrder: finalOrder ?? result.finishedOrder,
-          },
+          result,
         };
+      } else {
+        // Pass turn to next player in trick
+        room.turnId++;
+        this.startRoomTurnTimer(room);
+
+        // Release action lock before broadcasting state
+        room.isProcessingAction = false;
+
+        this.broadcastMaskedState(room.roomId);
+        return {
+          success: true,
+          card: serverCard,
+          actionId: options?.actionId,
+          roomSequence: room.roomSequence,
+          version: room.stateVersion,
+          turnId: room.turnId,
+          result,
+        };
+      }
+    }
+
+    if (state.currentPhase === 'TRIX_PLAY') {
+      const validation = TrixContract.validatePlay(serverCard, hand, state.trixColumns);
+      if (!validation.valid) {
+        return this.recordRejectedAction(room, options?.actionId, {
+          success: false,
+          code: 'INVALID_PLAY',
+          message: validation.reason || 'Illegal Trix card play',
+        });
+      }
+
+      const validateDuration = Date.now() - actionStart;
+      this.logger.log(
+        `[VALIDATED] Room: ${roomId}, Turn: ${room.turnId}, Version: ${room.stateVersion}, Duration: ${validateDuration}ms, Card: ${serverCard.rank}${serverCard.suit}`,
+      );
+
+      const result = this.gameRoomService.playCard(room.roomId, seat, serverCard) as {
+        finishedOrder: number[];
+        isContractOver: boolean;
+        scores?: Record<number, number>;
+      };
+      room.stateVersion++;
+
+      // BE-19: Record actionId only after successful state mutation
+      this.recordSuccessfulAction(room, seat, options?.actionId, { card: serverCard, seat });
+
+      if (options?.isAutoPlay) {
+        this.server.to(room.roomId).emit('auto_played', {
+          roomId: room.roomId,
+          seat,
+          card: serverCard,
+          phase: 'TRIX_PLAY',
+          turnId: room.turnId,
+          stateVersion: room.stateVersion,
+          roomSequence: ++room.roomSequence,
+        });
+      }
+
+      const remainingCards = room.engine.getState().hands[seat].length;
+      if (remainingCards === 1) {
+        const displayName = room.players[seat]?.displayName || `Seat ${seat + 1}`;
+        this.server.to(room.roomId).emit('one_card_alert', {
+          roomId: room.roomId,
+          seat,
+          displayName,
+          remainingCards: 1,
+          turnId: room.turnId,
+          stateVersion: room.stateVersion,
+          roomSequence: ++room.roomSequence,
+        });
+        // Bots schedule delayed one_card_announcement in BotActionService; emit immediately for humans (BE-14)
+        if (!room.players[seat]?.isBot) {
+          this.server.to(room.roomId).emit('one_card_announcement', {
+            roomId: room.roomId,
+            seat,
+            displayName,
+            remainingCards: 1,
+            turnId: room.turnId,
+            stateVersion: room.stateVersion,
+            roomSequence: ++room.roomSequence,
+          });
+        }
+      }
+
+      let contractOver = result.isContractOver;
+      let finalScores = result.scores;
+      let finalOrder = result.finishedOrder;
+
+      if (!contractOver && this.gameRoomService.areAllHumansFinishedTrix(room)) {
+        this.roomTimerService.stopTimer(room.roomId);
+        const botAction = this.getBotActionService();
+        const ffResult = botAction
+          ? botAction.fastForwardTrixBots(room.roomId)
+          : this.gameRoomService.fastForwardTrixFallback(room.roomId);
+        if (ffResult) {
+          contractOver = ffResult.isContractOver;
+          finalScores = ffResult.scores ?? finalScores;
+          finalOrder = ffResult.finishedOrder ?? finalOrder;
+        }
+      }
+
+      if (contractOver) {
+        this.handleContractEnd(room, finalScores, finalOrder);
+        // Release action lock before any final state emit
+        room.isProcessingAction = false;
+        if (room.engine.getState().currentPhase === 'GAME_OVER') {
+          this.broadcastMaskedState(room.roomId);
+        }
+      } else {
+        room.turnId++;
+        this.startRoomTurnTimer(room);
+        // Release action lock before broadcasting state
+        room.isProcessingAction = false;
+        this.broadcastMaskedState(room.roomId);
       }
 
       return {
-        success: false,
-        message: `Cannot play cards in phase: ${state.currentPhase}`,
+        success: true,
+        card: serverCard,
+        actionId: options?.actionId,
+        roomSequence: room.roomSequence,
+        version: room.stateVersion,
+        turnId: room.turnId,
+        result: {
+          ...result,
+          isContractOver: contractOver,
+          scores: finalScores ?? result.scores,
+          finishedOrder: finalOrder ?? result.finishedOrder,
+        },
       };
+    }
+
+    return this.recordRejectedAction(room, options?.actionId, {
+      success: false,
+      message: `Cannot play cards in phase: ${state.currentPhase}`,
+    });
     } catch (err: any) {
-      return { success: false, message: err.message };
+      return this.recordRejectedAction(room, options?.actionId, {
+        success: false,
+        message: err.message,
+      });
     } finally {
       room.isProcessingAction = false;
     }
@@ -1370,21 +1491,30 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       actionId: data.actionId,
       clientVersion: data.clientVersion,
       turnId: data.turnId,
+      isAutoPass: false,
     });
   }
 
   public executePassTrix(
     roomId: string,
     seat: number,
-    options?: { actionId?: string; clientVersion?: number; turnId?: number },
+    options?: { actionId?: string; clientVersion?: number; turnId?: number; isAutoPass?: boolean },
   ) {
     const room = this.gameRoomService.getRoom(roomId);
     if (!room || !room.engine) {
       return { success: false, message: 'Active game not found' };
     }
 
-    // Idempotency check: LRU map and per-seat action history
+    // Idempotency check: rejected actions first, then processed successful actions (BE-19)
     if (options?.actionId) {
+      if (room.rejectedActionIds?.has(options.actionId)) {
+        return {
+          ...room.rejectedActionIds.get(options.actionId),
+          duplicate: true,
+          actionId: options.actionId,
+        };
+      }
+
       if (!room.processedActionIds) room.processedActionIds = new Map();
       if (room.processedActionIds.has(options.actionId)) {
         return {
@@ -1409,34 +1539,31 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
           turnId: room.turnId,
         };
       }
-      seatActions.push(options.actionId);
-      if (seatActions.length > 10) seatActions.shift();
-      room.actionHistory.set(seat, seatActions);
     }
 
     const state = room.engine.getState();
 
     // Sequence versioning check
     if (options?.turnId !== undefined && options.turnId !== room.turnId) {
-      return {
+      return this.recordRejectedAction(room, options?.actionId, {
         success: false,
         code: 'NOT_YOUR_TURN',
         message: `Stale move. Current turnId: ${room.turnId}, received: ${options.turnId}`,
         currentTurn: state.currentTurnSeat,
         turnId: room.turnId,
         version: room.stateVersion,
-      };
+      });
     }
 
     if (state.currentTurnSeat !== seat) {
-      return {
+      return this.recordRejectedAction(room, options?.actionId, {
         success: false,
         code: 'NOT_YOUR_TURN',
         message: `Not your turn. Current turn: Seat ${state.currentTurnSeat}`,
         currentTurn: state.currentTurnSeat,
         turnId: room.turnId,
         version: room.stateVersion,
-      };
+      });
     }
 
     try {
@@ -1444,17 +1571,15 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       room.stateVersion++;
       room.turnId++;
 
-      if (options?.actionId) {
-        if (room.processedActionIds.size >= 50) {
-          const oldestKey = room.processedActionIds.keys().next().value;
-          if (oldestKey) room.processedActionIds.delete(oldestKey);
-        }
-        room.processedActionIds.set(options.actionId, { passed: true });
-      }
+      // BE-19: Record actionId only after pass validation & mutation succeed
+      this.recordSuccessfulAction(room, seat, options?.actionId, { passed: true });
 
-      this.server.to(room.roomId).emit('auto_passed', {
+      const isAutoPass = options?.isAutoPass === true;
+      const passEvent = isAutoPass ? 'auto_passed' : 'player_passed';
+      this.server.to(room.roomId).emit(passEvent, {
         roomId: room.roomId,
         seat,
+        isAutoPass,
         turnId: room.turnId,
         stateVersion: room.stateVersion,
         roomSequence: ++room.roomSequence,
@@ -1465,13 +1590,17 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
 
       return {
         success: true,
+        isAutoPass,
         turnId: room.turnId,
         version: room.stateVersion,
         actionId: options?.actionId,
         roomSequence: room.roomSequence,
       };
     } catch (err: any) {
-      return { success: false, message: err.message };
+      return this.recordRejectedAction(room, options?.actionId, {
+        success: false,
+        message: err.message,
+      });
     }
   }
 
@@ -1599,7 +1728,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
         if (card) {
           this.executePlayCard(room.roomId, seat, card, { isAutoPlay: true });
         } else {
-          this.executePassTrix(room.roomId, seat);
+          this.executePassTrix(room.roomId, seat, { isAutoPass: true });
         }
         return;
       }
@@ -1640,6 +1769,8 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
 
     if (state.currentPhase === 'GAME_OVER') {
       this.getBotActionService()?.cancelPendingActions(room.roomId);
+      this.roomTimerService.stopTimer(room.roomId);
+      room.turnDeadlineTimestamp = null;
 
       this.server.to(room.roomId).emit('game_over', {
         roomId: room.roomId,
@@ -1653,7 +1784,8 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       this.gameRoomService.saveMatchHistory(room).catch((err) => {
         this.logger.error(`Failed to asynchronously save match history: ${err.message}`);
       });
-      this.roomTimerService.stopTimer(room.roomId);
+      // BE-10: Mark FINISHED, release user mappings/timers, and expire room after retention period
+      this.gameRoomService.completeRoom(room.roomId);
     } else {
       this.startRoomTurnTimer(room);
       this.broadcastMaskedState(room.roomId);
@@ -1669,6 +1801,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     if (!room || !room.engine) return;
 
     const state = room.engine.getState();
+    const snapshotSequence = ++room.roomSequence;
 
     const seatsInfo: Record<number, PlayerSeatInfo> = {};
     for (let s = 0; s < 4; s++) {
@@ -1703,7 +1836,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
           turnId: room.turnId,
           stateVersion: room.stateVersion,
           turnDeadlineTimestamp: room.turnDeadlineTimestamp,
-          roomSequence: room.roomSequence,
+          roomSequence: snapshotSequence,
           serverTime: Date.now(),
           deadlineAt: room.turnDeadlineTimestamp ?? null,
         });

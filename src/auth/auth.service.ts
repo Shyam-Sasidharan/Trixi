@@ -31,8 +31,18 @@ export interface SocialProfileInput {
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
-  private readonly jwtSecret = process.env.JWT_SECRET || 'trix-secret-key-change-in-production';
-  private readonly refreshSecret = process.env.JWT_REFRESH_SECRET || 'trix-refresh-secret-key-change-in-production';
+  private readonly jwtSecret = (() => {
+    if (!process.env.JWT_SECRET && process.env.NODE_ENV === 'production') {
+      throw new Error('JWT_SECRET must be configured in production');
+    }
+    return process.env.JWT_SECRET || 'trix-secret-key-change-in-production';
+  })();
+  private readonly refreshSecret = (() => {
+    if (!process.env.JWT_REFRESH_SECRET && process.env.NODE_ENV === 'production') {
+      throw new Error('JWT_REFRESH_SECRET must be configured in production');
+    }
+    return process.env.JWT_REFRESH_SECRET || 'trix-refresh-secret-key-change-in-production';
+  })();
   private readonly googleClient = new OAuth2Client();
 
   constructor(

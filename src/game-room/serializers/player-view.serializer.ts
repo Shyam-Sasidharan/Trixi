@@ -37,6 +37,14 @@ export interface PlayerSeatInfo {
   stats?: any;
 }
 
+export interface SeatCapturedSummary {
+  tricksWon: number;
+  capturedQueens: Card[];
+  hasKingOfHearts: boolean;
+  diamondsCount: number;
+  capturedPenaltyCards: Card[];
+}
+
 export interface SanitizedPlayerGameState {
   roomId: string;
   gamePhase: GamePhase;
@@ -54,6 +62,8 @@ export interface SanitizedPlayerGameState {
   opponents: OpponentView[]; // Opponents with ONLY card counts, zero-trust
   doubledCardsOnTable: Array<{ card: Card; declaredBySeat: number }>;
   currentTrick: Array<{ seat: number; card: Card }>;
+  trickHistory: Array<{ winnerSeat: number; cards: Array<{ seat: number; card: Card }> }>;
+  capturedSummaryBySeat: Record<number, SeatCapturedSummary>;
   trixColumns: TrixColumns;
   scores: {
     totalScores: Record<number, number>;
@@ -121,7 +131,10 @@ export class PlayerViewSerializer {
       });
     }
 
-    // Determine eligible cards that target player can double right now
+    const kingdom = matchState.kingdoms[matchState.currentKingdomIndex];
+    const kingdomOwnerSeat = Number(kingdom ? kingdom.ownerSeat : 0);
+
+    // Determine eligible cards that target player can double right now (BE-21: Kingdom Owner cannot double K♥)
     const isDoublingPhase = matchState.currentPhase === 'DOUBLING_PHASE';
     const canDoubleCards: Card[] = [];
 
@@ -140,11 +153,12 @@ export class PlayerViewSerializer {
           }
         }
 
-        // If King of Hearts and contract has King of Hearts
+        // If King of Hearts and contract has King of Hearts (forbidden for Kingdom Owner)
         if (
           card.suit === 'HEARTS' &&
           card.rank === 'K' &&
-          matchState.activeContracts.includes('KING_OF_HEARTS')
+          matchState.activeContracts.includes('KING_OF_HEARTS') &&
+          targetSeat !== kingdomOwnerSeat
         ) {
           const alreadyDoubled = matchState.doubledCards.some(
             (dc) => dc.suit === 'HEARTS' && dc.rank === 'K',
@@ -181,14 +195,45 @@ export class PlayerViewSerializer {
         : null;
     const lastTrickWinner = lastTrick ? lastTrick.seat : null;
 
-    const kingdom = matchState.kingdoms[matchState.currentKingdomIndex];
+    // Public capture history for mid-deal reconnect reconstruction (BE-23)
+    const capturedSummaryBySeat: Record<number, SeatCapturedSummary> = {
+      0: { tricksWon: 0, capturedQueens: [], hasKingOfHearts: false, diamondsCount: 0, capturedPenaltyCards: [] },
+      1: { tricksWon: 0, capturedQueens: [], hasKingOfHearts: false, diamondsCount: 0, capturedPenaltyCards: [] },
+      2: { tricksWon: 0, capturedQueens: [], hasKingOfHearts: false, diamondsCount: 0, capturedPenaltyCards: [] },
+      3: { tricksWon: 0, capturedQueens: [], hasKingOfHearts: false, diamondsCount: 0, capturedPenaltyCards: [] },
+    };
+
+    const trickHistory = (matchState.trickHistory || []).map((entry) => {
+      const summary = capturedSummaryBySeat[entry.seat];
+      if (summary) {
+        summary.tricksWon += 1;
+        for (const tc of entry.trick.cards) {
+          const c = tc.card;
+          if (c.rank === 'Q') {
+            summary.capturedQueens.push(c);
+            summary.capturedPenaltyCards.push(c);
+          }
+          if (c.suit === 'HEARTS' && c.rank === 'K') {
+            summary.hasKingOfHearts = true;
+            summary.capturedPenaltyCards.push(c);
+          }
+          if (c.suit === 'DIAMONDS') {
+            summary.diamondsCount += 1;
+          }
+        }
+      }
+      return {
+        winnerSeat: entry.seat,
+        cards: entry.trick.cards.map((tc) => ({ seat: tc.seat, card: tc.card })),
+      };
+    });
 
     return {
       roomId,
       gamePhase: matchState.currentPhase,
       currentPhase: matchState.currentPhase,
       kingdomIndex: (matchState.currentKingdomIndex ?? 0) + 1,
-      kingdomOwnerSeat: Number(kingdom ? kingdom.ownerSeat : 0),
+      kingdomOwnerSeat,
       currentTurnSeat: Number(matchState.currentTurnSeat),
       activeContracts: [...matchState.activeContracts],
       consumedContracts: kingdom ? [...kingdom.consumedContracts] : [],
@@ -200,6 +245,8 @@ export class PlayerViewSerializer {
       opponents,
       doubledCardsOnTable,
       currentTrick,
+      trickHistory,
+      capturedSummaryBySeat,
       trixColumns: matchState.trixColumns,
       scores: {
         totalScores: { ...matchState.scores },

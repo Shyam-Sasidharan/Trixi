@@ -108,8 +108,18 @@ export class TrixEngine {
       throw new Error(`Cannot select contracts during phase: ${this.state.currentPhase}`);
     }
 
-    if (contracts.length === 0) {
+    if (!Array.isArray(contracts) || contracts.length === 0) {
       throw new Error('Must select at least one contract');
+    }
+
+    // Validate all contract names against allowed registry and disallow duplicates (BE-11)
+    for (const c of contracts) {
+      if (!ALL_CONTRACTS.includes(c)) {
+        throw new Error(`Invalid contract type: ${String(c)}`);
+      }
+    }
+    if (new Set(contracts).size !== contracts.length) {
+      throw new Error('Duplicate contracts cannot be selected in the same round');
     }
 
     const kingdom = this.getActiveKingdom();
@@ -197,24 +207,31 @@ export class TrixEngine {
     }
 
     const hand = this.state.hands[seat];
+    const ownerSeat = this.getActiveKingdom().ownerSeat;
+    // Resolve strictly from server-owned hand (BE-4)
+    const cardInHand = hand.find(
+      (c) => (c.suit === card.suit && c.rank === card.rank) || (card.id && c.id === card.id),
+    );
+    if (!cardInHand) {
+      throw new Error(`Player at seat ${seat} does not hold the specified card`);
+    }
+
     const canDouble = DoublingManager.canPlayerDoubleCard(
       seat,
-      card,
+      cardInHand,
       hand,
       this.state.activeContracts,
+      ownerSeat,
     );
 
     if (!canDouble) {
-      throw new Error(`Player at seat ${seat} cannot double ${card.rank} of ${card.suit}`);
+      throw new Error(`Player at seat ${seat} cannot double ${cardInHand.rank} of ${cardInHand.suit}`);
     }
 
     // Mark card as doubled
-    const cardInHand = hand.find((c) => c.suit === card.suit && c.rank === card.rank);
-    if (cardInHand) {
-      cardInHand.isDoubled = true;
-      cardInHand.doubledBySeat = seat;
-      this.state.doubledCards.push({ ...cardInHand });
-    }
+    cardInHand.isDoubled = true;
+    cardInHand.doubledBySeat = seat;
+    this.state.doubledCards.push({ ...cardInHand });
   }
 
   /**
@@ -250,9 +267,24 @@ export class TrixEngine {
     }
 
     const hand = this.state.hands[seat];
+    // Resolve card strictly from server-owned hand and ignore client power/suit/rank overrides (BE-4)
+    const authoritativeCard = hand.find(
+      (c) => (c.suit === card.suit && c.rank === card.rank) || (card.id && c.id === card.id),
+    );
+    if (!authoritativeCard) {
+      throw new Error('Card is not in player hand');
+    }
+
+    const serverCard: Card = {
+      id: authoritativeCard.id || `${authoritativeCard.suit}_${authoritativeCard.rank}`,
+      suit: authoritativeCard.suit,
+      rank: authoritativeCard.rank,
+      power: RANK_POWERS[authoritativeCard.rank],
+    };
+
     const validation = TrickEngine.validatePlay(
       hand,
-      card,
+      serverCard,
       this.state.currentTrick,
       this.state.brokenSuits,
       this.state.activeContracts,
@@ -265,27 +297,25 @@ export class TrixEngine {
 
     // Check if doubled card was played
     const isDoubled = this.state.doubledCards.find(
-      (dc) => dc.suit === card.suit && dc.rank === card.rank,
+      (dc) => dc.suit === serverCard.suit && dc.rank === serverCard.rank,
     );
-    const authoritativeCard = hand.find((c) => c.suit === card.suit && c.rank === card.rank) || card;
     const cardToPlay: Card = {
-      ...authoritativeCard,
-      power: RANK_POWERS[card.rank] ?? card.power,
+      ...serverCard,
       isDoubled: !!isDoubled,
       doubledBySeat: isDoubled?.doubledBySeat,
     };
 
     // Remove card from hand
     this.state.hands[seat] = hand.filter(
-      (c) => !(c.suit === card.suit && c.rank === card.rank),
+      (c) => !(c.suit === serverCard.suit && c.rank === serverCard.rank),
     );
 
     // Track broken suits
-    this.state.brokenSuits.add(card.suit);
+    this.state.brokenSuits.add(serverCard.suit);
 
     // If leading, set lead suit
     if (this.state.currentTrick.cards.length === 0) {
-      this.state.currentTrick.leadSuit = card.suit;
+      this.state.currentTrick.leadSuit = serverCard.suit;
     }
 
     this.state.currentTrick.cards.push({ seat, card: cardToPlay });
@@ -383,11 +413,32 @@ export class TrixEngine {
     );
 
     if (result.isSweepRollback) {
-      // 13-Diamond Sweep triggered!
-      // In Free Mercy single diamond: only diamond was zeroed.
-      // Re-deal and return to selection phase for this kingdom!
+      // 13-Diamond Sweep triggered when DIAMONDS is active (BE-18):
+      // In Crazy Complex or all-4-negatives combo: cancel all contract scores and redeal everything.
+      // In Free Mercy partial combo: preserve non-Diamond contract scores, consume non-Diamond contracts, and replay Diamonds only.
+      const allFourNegatives = NEGATIVE_CONTRACTS.every((c) =>
+        this.state.activeContracts.includes(c),
+      );
+      const cancelAll = this.state.kingdomType === 'CRAZY_COMPLEX' || allFourNegatives;
+
+      if (!cancelAll) {
+        const nonDiamondContracts = this.state.activeContracts.filter((c) => c !== 'DIAMONDS');
+        if (nonDiamondContracts.length > 0) {
+          for (let s = 0; s < 4; s++) {
+            this.state.scores[s] += result.scores[s];
+          }
+          this.state.roundScores.push(result.scores);
+          const kingdom = this.getActiveKingdom();
+          kingdom.consumedContracts.push(...nonDiamondContracts);
+        }
+      }
+
+      // Re-deal and return to selection phase for this kingdom owner (BE-22)
+      const ownerSeat = this.getActiveKingdom().ownerSeat;
       this.redeal();
+      this.state.activeContracts = [];
       this.state.currentPhase = 'KINGDOM_SELECTION';
+      this.state.currentTurnSeat = ownerSeat;
       return {
         trickCompleted: true,
         contractEnded: true,
@@ -431,17 +482,32 @@ export class TrixEngine {
     }
 
     const hand = this.state.hands[seat];
-    const validation = TrixContract.validatePlay(card, hand, this.state.trixColumns);
+    // Resolve strictly from server-owned hand and ignore client power/suit/rank overrides (BE-4)
+    const authoritativeCard = hand.find(
+      (c) => (c.suit === card.suit && c.rank === card.rank) || (card.id && c.id === card.id),
+    );
+    if (!authoritativeCard) {
+      throw new Error('Card not in player hand');
+    }
+
+    const serverCard: Card = {
+      id: authoritativeCard.id || `${authoritativeCard.suit}_${authoritativeCard.rank}`,
+      suit: authoritativeCard.suit,
+      rank: authoritativeCard.rank,
+      power: RANK_POWERS[authoritativeCard.rank],
+    };
+
+    const validation = TrixContract.validatePlay(serverCard, hand, this.state.trixColumns);
     if (!validation.valid) {
       throw new Error(validation.reason || 'Illegal Trix card play');
     }
 
     // Apply card to columns
-    this.state.trixColumns = TrixContract.applyCardPlay(card, this.state.trixColumns);
+    this.state.trixColumns = TrixContract.applyCardPlay(serverCard, this.state.trixColumns);
 
     // Remove from hand
     this.state.hands[seat] = hand.filter(
-      (c) => !(c.suit === card.suit && c.rank === card.rank),
+      (c) => !(c.suit === serverCard.suit && c.rank === serverCard.rank),
     );
 
     // Check if player just emptied their hand

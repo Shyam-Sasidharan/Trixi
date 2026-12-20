@@ -167,9 +167,13 @@ export class BotBrainService {
   /**
    * Decides which eligible cards to double during DOUBLING_PHASE.
    * Queens: Double only if backed by 3+ lower cards of that suit.
-   * King of Hearts: Double only if holding 4+ other Hearts.
+   * King of Hearts: Double only if holding 4+ other Hearts AND not Kingdom Owner (BE-21).
    */
-  public decideDoubling(botHand: Card[], activeContracts: ContractType[]): Card[] {
+  public decideDoubling(
+    botHand: Card[],
+    activeContracts: ContractType[],
+    isKingdomOwner: boolean = false,
+  ): Card[] {
     const toDouble: Card[] = [];
 
     // Evaluate Queens
@@ -185,8 +189,8 @@ export class BotBrainService {
       }
     }
 
-    // Evaluate King of Hearts
-    if (activeContracts.includes('KING_OF_HEARTS')) {
+    // Evaluate King of Hearts (Kingdom Owner cannot double K♥)
+    if (!isKingdomOwner && activeContracts.includes('KING_OF_HEARTS')) {
       const koh = botHand.find((c) => c.suit === 'HEARTS' && c.rank === 'K' && !c.isDoubled);
       if (koh) {
         const otherHearts = botHand.filter(

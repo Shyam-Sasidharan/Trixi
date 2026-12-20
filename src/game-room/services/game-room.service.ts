@@ -69,6 +69,8 @@ export interface ActiveGameRoom {
   turnDeadlineTimestamp: number | null;
   actionHistory: Map<number, string[]>;
   processedActionIds: Map<string, any>;
+  rejectedActionIds: Map<string, any>;
+  finishedCleanupTimer?: NodeJS.Timeout;
   isProcessingAction?: boolean;
 }
 
@@ -179,7 +181,8 @@ export class GameRoomService {
       null,
     ];
 
-    const turnTime = config.turnTime && [10, 20, 30].includes(config.turnTime) ? config.turnTime : 20;
+    const turnTime =
+      config.turnTime && [10, 20, 30, 40].includes(config.turnTime) ? config.turnTime : 20;
 
     const room: ActiveGameRoom = {
       roomId,
@@ -203,6 +206,7 @@ export class GameRoomService {
       turnDeadlineTimestamp: null,
       actionHistory: new Map(),
       processedActionIds: new Map(),
+      rejectedActionIds: new Map(),
     };
 
     this.rooms.set(roomId, room);
@@ -349,6 +353,7 @@ export class GameRoomService {
     gameMode: GameMode,
     kingdomType: KingdomType,
     allowBots?: boolean,
+    turnTime?: number,
   ): ActiveGameRoom | null {
     for (const room of this.rooms.values()) {
       if (
@@ -357,7 +362,8 @@ export class GameRoomService {
         room.status === 'WAITING' &&
         room.gameMode === gameMode &&
         room.kingdomType === kingdomType &&
-        (allowBots === undefined || room.allowBots === allowBots)
+        (allowBots === undefined || room.allowBots === allowBots) &&
+        (turnTime === undefined || room.turnTime === turnTime)
       ) {
         const hasOpenSeat = room.players.some((p) => p === null);
         if (hasOpenSeat) {
@@ -369,10 +375,16 @@ export class GameRoomService {
   }
 
   /**
-   * Returns current count of active game rooms.
+   * Returns current count of active (non-finished, non-cancelled) game rooms (BE-10).
    */
   public getActiveRoomsCount(): number {
-    return this.rooms.size;
+    let count = 0;
+    for (const room of this.rooms.values()) {
+      if (room.status !== 'FINISHED' && room.status !== 'CANCELLED') {
+        count++;
+      }
+    }
+    return count;
   }
 
   public findRoomBySocketId(socketId: string): { room: ActiveGameRoom; seat: number } | null {
@@ -498,11 +510,52 @@ export class GameRoomService {
     this.userToSocket.delete(userId);
     this.userToRoom.delete(userId);
 
-    // If host left and game hasn't started, cancel room or pass host
+    // Destroy room if no players remain or only bots remain in a WAITING lobby (BE-3)
     const remainingPlayers = room.players.filter((p) => p !== null);
-    if (remainingPlayers.length === 0) {
+    if (
+      remainingPlayers.length === 0 ||
+      (room.status === 'WAITING' && remainingPlayers.every((p) => p!.isBot))
+    ) {
       this.destroyRoom(roomId);
     }
+  }
+
+  /**
+   * Marks a match FINISHED at game over, clears all user/socket lookup mappings so
+   * reconnect_game will not restore a finished match, and schedules room expiry (BE-10).
+   */
+  public completeRoom(roomId: string, retentionMs: number = 15000): void {
+    const room = this.rooms.get(roomId);
+    if (!room) return;
+
+    room.status = 'FINISHED';
+    room.turnDeadlineTimestamp = null;
+
+    for (const p of room.players) {
+      if (p) {
+        if (p.disconnectTimer) {
+          clearTimeout(p.disconnectTimer);
+          p.disconnectTimer = undefined;
+        }
+        if (p.socketId) {
+          this.socketToRoom.delete(p.socketId);
+          this.socketToUser.delete(p.socketId);
+        }
+        this.userToSocket.delete(p.userId);
+        this.userToRoom.delete(p.userId);
+      }
+    }
+
+    if (room.finishedCleanupTimer) {
+      clearTimeout(room.finishedCleanupTimer);
+    }
+    room.finishedCleanupTimer = setTimeout(() => {
+      this.destroyRoom(roomId);
+    }, retentionMs);
+    if (typeof room.finishedCleanupTimer.unref === 'function') {
+      room.finishedCleanupTimer.unref();
+    }
+    this.logger.log(`Room marked FINISHED and user mappings cleared: ${roomId}`);
   }
 
   /**
@@ -518,6 +571,10 @@ export class GameRoomService {
     }
     const room = this.rooms.get(roomId);
     if (room) {
+      if (room.finishedCleanupTimer) {
+        clearTimeout(room.finishedCleanupTimer);
+        room.finishedCleanupTimer = undefined;
+      }
       for (const p of room.players) {
         if (p) {
           if (p.disconnectTimer) clearTimeout(p.disconnectTimer);
@@ -562,10 +619,19 @@ export class GameRoomService {
     const room = this.getRoom(roomId);
     if (!room || !room.engine) throw new Error('Active game not found');
     const state = room.engine.getState();
-    // Server-authoritative card power sanitization: never trust client-sent power
+    const hand = state.hands[seat] || [];
+    // Resolve card strictly from server-owned hand (BE-4)
+    const owned = hand.find(
+      (c) => (c.suit === card.suit && c.rank === card.rank) || (card.id && c.id === card.id),
+    );
+    if (!owned) {
+      throw new Error('Card is not in player hand');
+    }
     const authoritativeCard: Card = {
-      ...card,
-      power: RANK_POWERS[card.rank] ?? card.power,
+      id: owned.id || `${owned.suit}_${owned.rank}`,
+      suit: owned.suit,
+      rank: owned.rank,
+      power: RANK_POWERS[owned.rank],
     };
     if (state.currentPhase === 'TRICK_PLAY') {
       return room.engine.playTrickCard(seat, authoritativeCard);

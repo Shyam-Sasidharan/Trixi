@@ -19,14 +19,24 @@ export class DoublingManager {
 
   /**
    * Validates if a player holds this card and can double it.
+   * Note: The Kingdom Owner cannot double the King of Hearts (BE-21).
    */
   static canPlayerDoubleCard(
     seat: number,
     card: Card,
     hand: Card[],
     activeContracts: ContractType[],
+    kingdomOwnerSeat?: number,
   ): boolean {
     if (!this.isCardEligibleForDoubling(card, activeContracts)) {
+      return false;
+    }
+    if (
+      card.rank === 'K' &&
+      card.suit === 'HEARTS' &&
+      kingdomOwnerSeat !== undefined &&
+      seat === kingdomOwnerSeat
+    ) {
       return false;
     }
     return hand.some((c) => c.suit === card.suit && c.rank === card.rank && !c.isDoubled);

@@ -225,9 +225,11 @@ export class BotActionService {
     if (!room.engine) return;
     const state = room.engine.getState();
     const hand = state.hands[seat] || [];
+    const isKingdomOwner = room.engine.getActiveKingdom().ownerSeat === seat;
     const cardsToDouble = this.botBrainService.decideDoubling(
       hand,
       state.activeContracts,
+      isKingdomOwner,
     );
 
     if (cardsToDouble.length > 0) {
