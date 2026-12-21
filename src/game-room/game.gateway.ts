@@ -26,7 +26,8 @@ import { RoomTimerService, TimerTickEvent } from './services/room-timer.service.
 import { PlayerViewSerializer, PlayerSeatInfo } from './serializers/player-view.serializer.js';
 import { ALL_CONTRACTS, ContractType, GameMode, KingdomType } from '../game-engine/types/contract.types.js';
 import { Card, RANK_POWERS } from '../game-engine/types/card.types.js';
-import { randomUUID } from 'crypto';
+import { ScoringEngine } from '../game-engine/scoring-engine.js';
+import { createHmac, randomUUID, timingSafeEqual } from 'crypto';
 import { TrickEngine } from '../game-engine/trick-engine.js';
 import { TrixContract } from '../game-engine/contracts/trix.contract.js';
 import { BotActionService } from '../bot/bot-action.service.js';
@@ -295,9 +296,63 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     return envSecret || 'trix-secret-key-change-in-production';
   }
 
+  private signGuestToken(guestId: string, displayName: string): string {
+    const secret = this.getJwtSecret();
+    if (this.jwtService) {
+      return this.jwtService.sign(
+        { sub: guestId, type: 'guest', displayName },
+        { secret, expiresIn: '24h' },
+      );
+    }
+    const payload = Buffer.from(
+      JSON.stringify({ sub: guestId, type: 'guest', displayName, exp: Date.now() + 86400_000 }),
+    ).toString('base64url');
+    const sig = createHmac('sha256', secret).update(payload).digest('base64url');
+    return `${payload}.${sig}`;
+  }
+
+  private verifyGuestTokenSync(token: string): { guestId: string; displayName?: string } {
+    const secret = this.getJwtSecret();
+    if (this.jwtService) {
+      const payload = this.jwtService.verify(token, { secret });
+      if (
+        payload?.type !== 'guest' ||
+        typeof payload?.sub !== 'string' ||
+        !payload.sub.startsWith('guest-')
+      ) {
+        throw new UnauthorizedException('Invalid guest session token');
+      }
+      return { guestId: payload.sub, displayName: payload.displayName };
+    }
+    const [payloadB64, sig] = token.split('.');
+    if (!payloadB64 || !sig) {
+      throw new UnauthorizedException('Malformed guest session token');
+    }
+    const expected = createHmac('sha256', secret).update(payloadB64).digest('base64url');
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expected);
+    if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) {
+      throw new UnauthorizedException('Invalid guest session signature');
+    }
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    if (
+      parsed?.type !== 'guest' ||
+      typeof parsed?.sub !== 'string' ||
+      !parsed.sub.startsWith('guest-') ||
+      parsed.exp < Date.now()
+    ) {
+      throw new UnauthorizedException('Expired or invalid guest session token');
+    }
+    return { guestId: parsed.sub, displayName: parsed.displayName };
+  }
+
+  private async verifyGuestToken(token: string): Promise<{ guestId: string; displayName?: string }> {
+    return this.verifyGuestTokenSync(token);
+  }
+
   /**
-   * Validates JWT token from handshake auth or headers, attaching user to socket.
-   * Rejects invalid tokens and always generates guest IDs server-side (BE-5).
+   * Validates JWT token or signed guest resume token from handshake auth/headers, attaching user to socket.
+   * Rejects invalid tokens and always generates fresh guest IDs server-side (BE-5 + Guest Resume).
    */
   async handleConnection(client: Socket) {
     try {
@@ -333,14 +388,37 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
         } as SocketUser;
         client.data.userId = verifiedUserId;
         client.data.isAuthenticated = true;
+        client.data.isGuest = false;
       } else {
-        // Guest socket: always generate guest ID server-side; never trust query-supplied userId (BE-5)
-        const guestId = client.data?.user?.id || `guest-${randomUUID()}`;
-        const guestName =
-          (typeof client.handshake?.query?.displayName === 'string' &&
-            client.handshake.query.displayName.trim().slice(0, 32)) ||
-          client.data?.user?.displayName ||
-          `Guest ${guestId.slice(-4).toUpperCase()}`;
+        const rawGuestToken =
+          client.handshake?.auth?.guestToken ||
+          client.handshake?.headers?.['x-guest-token'] ||
+          client.handshake?.query?.guestToken;
+
+        let guestId: string;
+        let guestName: string;
+        let guestToken: string;
+
+        if (typeof rawGuestToken === 'string' && rawGuestToken.trim().length > 0) {
+          const verified = await this.verifyGuestToken(rawGuestToken.trim());
+          guestId = verified.guestId;
+          guestName =
+            (typeof client.handshake?.query?.displayName === 'string' &&
+              client.handshake.query.displayName.trim().slice(0, 32)) ||
+            verified.displayName ||
+            `Guest ${guestId.slice(-4).toUpperCase()}`;
+          guestToken = rawGuestToken.trim();
+        } else {
+          // Fresh guest: generate guest ID server-side; never trust query-supplied userId (BE-5)
+          guestId = client.data?.user?.id || `guest-${randomUUID()}`;
+          guestName =
+            (typeof client.handshake?.query?.displayName === 'string' &&
+              client.handshake.query.displayName.trim().slice(0, 32)) ||
+            client.data?.user?.displayName ||
+            `Guest ${guestId.slice(-4).toUpperCase()}`;
+          guestToken = this.signGuestToken(guestId, guestName);
+        }
+
         if (!client.data.user) {
           client.data.user = {
             id: guestId,
@@ -349,7 +427,15 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
           } as SocketUser;
         }
         client.data.userId = client.data.user.id;
+        client.data.guestToken = guestToken;
         client.data.isAuthenticated = false;
+        client.data.isGuest = true;
+
+        client.emit?.('guest_session', {
+          guestId,
+          guestToken,
+          displayName: client.data.user.displayName,
+        });
       }
 
       this.logger.log(`Socket connected: ${client.id} [User: ${client.data.user.displayName}]`);
@@ -462,6 +548,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
           kingdomType: existingRoom.kingdomType,
           seat: result.seat,
           matchStarted: result.matchStarted,
+          ...(client.data?.guestToken ? { guestToken: client.data.guestToken } : {}),
         };
       }
     }
@@ -491,6 +578,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       kingdomType: room.kingdomType,
       seat: 0,
       matchStarted: false,
+      ...(client.data?.guestToken ? { guestToken: client.data.guestToken } : {}),
     };
   }
 
@@ -530,6 +618,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
         roomId: result.room.roomId,
         seat: result.seat,
         matchStarted: result.matchStarted,
+        ...(client.data?.guestToken ? { guestToken: client.data.guestToken } : {}),
       };
     } catch (err: any) {
       const msg = err.message || '';
@@ -599,6 +688,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
           turnTime: existingRoom.turnTime,
           seat: result.seat,
           matchStarted: result.matchStarted,
+          ...(client.data?.guestToken ? { guestToken: client.data.guestToken } : {}),
         };
       }
 
@@ -623,6 +713,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
         turnTime: room.turnTime,
         seat: 0,
         matchStarted: false,
+        ...(client.data?.guestToken ? { guestToken: client.data.guestToken } : {}),
       };
     } catch (err: any) {
       this.logger.error(`quick_play failed: ${err.message}`, err.stack);
@@ -742,8 +833,35 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
   @SubscribeMessage('reconnect_game')
   handleReconnectGame(
     @ConnectedSocket() client: Socket,
-    @MessageBody() data?: { roomId?: string },
+    @MessageBody() data?: { roomId?: string; guestToken?: string },
   ) {
+    if (data?.guestToken && !client.data?.isAuthenticated) {
+      try {
+        const verified = this.verifyGuestTokenSync(data.guestToken);
+        if (!client.data) client.data = {};
+        const guestName =
+          verified.displayName ||
+          client.data?.user?.displayName ||
+          `Guest ${verified.guestId.slice(-4).toUpperCase()}`;
+        client.data.user = {
+          id: verified.guestId,
+          email: `${verified.guestId}@trix.local`,
+          displayName: guestName,
+        } as SocketUser;
+        client.data.userId = verified.guestId;
+        client.data.guestToken = data.guestToken;
+        client.data.isAuthenticated = false;
+        client.data.isGuest = true;
+      } catch {
+        return {
+          success: false,
+          restored: false,
+          code: 'UNAUTHORIZED',
+          message: 'Invalid or expired guest session token',
+        };
+      }
+    }
+
     const user = this.getUserFromSocket(client);
     const room = data?.roomId
       ? this.gameRoomService.getRoom(data.roomId)
@@ -825,6 +943,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       turnId: room.turnId,
       roomSequence: room.roomSequence,
       deadlineAt: room.turnDeadlineTimestamp ?? null,
+      ...(client.data?.guestToken ? { guestToken: client.data.guestToken } : {}),
     };
   }
 
@@ -1772,9 +1891,37 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       this.roomTimerService.stopTimer(room.roomId);
       room.turnDeadlineTimestamp = null;
 
+      const rankings = ScoringEngine.computeRankings(state.scores);
+      const teamScores =
+        room.gameMode === 'TEAM' ? ScoringEngine.aggregateTeamScores(state.scores) : undefined;
+      let winnerSeats: number[];
+      let isTie: boolean;
+
+      if (teamScores) {
+        isTie = teamScores.team1 === teamScores.team2;
+        winnerSeats = isTie
+          ? [0, 1, 2, 3]
+          : teamScores.team1 > teamScores.team2
+            ? [0, 2]
+            : [1, 3];
+      } else {
+        const maxScore = Math.max(
+          state.scores[0] ?? 0,
+          state.scores[1] ?? 0,
+          state.scores[2] ?? 0,
+          state.scores[3] ?? 0,
+        );
+        winnerSeats = [0, 1, 2, 3].filter((s) => (state.scores[s] ?? 0) === maxScore);
+        isTie = winnerSeats.length > 1;
+      }
+
       this.server.to(room.roomId).emit('game_over', {
         roomId: room.roomId,
         finalScores: state.scores,
+        rankings,
+        ...(teamScores ? { teamScores } : {}),
+        winnerSeats,
+        isTie,
         turnId: room.turnId,
         stateVersion: room.stateVersion,
         roomSequence: ++room.roomSequence,

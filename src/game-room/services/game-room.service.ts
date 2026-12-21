@@ -256,6 +256,9 @@ export class GameRoomService {
     const existingPlayerIndex = room.players.findIndex((p) => p?.userId === user.id);
     if (existingPlayerIndex !== -1) {
       const player = room.players[existingPlayerIndex]!;
+      if (player.socketId && player.socketId !== socketId) {
+        this.clearSocketMappingIfMatches(player.socketId, room.roomId, existingPlayerIndex, user.id);
+      }
       player.socketId = socketId;
       player.isConnected = true;
       if (player.disconnectTimer) {
@@ -265,6 +268,7 @@ export class GameRoomService {
       this.socketToRoom.set(socketId, { roomId: room.roomId, seat: existingPlayerIndex });
       this.userToSocket.set(user.id, socketId);
       this.socketToUser.set(socketId, user.id);
+      this.userToRoom.set(user.id, room.roomId);
       return { room, seat: existingPlayerIndex, matchStarted: room.status === 'IN_PROGRESS' };
     }
 
@@ -410,7 +414,32 @@ export class GameRoomService {
   }
 
   /**
+   * Deletes socket/user lookup entries ONLY when they still point to the exact
+   * expected room/seat/user/socket tuple, preventing stale disconnects or old-room
+   * cleanup from revoking an active reconnected session (BE-24).
+   */
+  private clearSocketMappingIfMatches(
+    socketId: string | undefined,
+    roomId: string,
+    seat?: number,
+    userId?: string,
+  ): void {
+    if (!socketId) return;
+    const roomMap = this.socketToRoom.get(socketId);
+    if (roomMap && roomMap.roomId === roomId && (seat === undefined || roomMap.seat === seat)) {
+      this.socketToRoom.delete(socketId);
+    }
+    if (userId && this.socketToUser.get(socketId) === userId) {
+      this.socketToUser.delete(socketId);
+    }
+    if (userId && this.userToSocket.get(userId) === socketId) {
+      this.userToSocket.delete(userId);
+    }
+  }
+
+  /**
    * Handles player disconnection with a 30-second grace timer.
+   * Ignores stale socket disconnects if the seat has already rebound to a newer socketId (BE-24).
    */
   public handleDisconnect(
     socketId: string,
@@ -420,33 +449,47 @@ export class GameRoomService {
     if (!mapping) return null;
 
     const room = this.rooms.get(mapping.roomId);
-    if (!room) return null;
+    const userId = this.socketToUser.get(socketId);
+    const player = room?.players[mapping.seat];
 
-    const player = room.players[mapping.seat];
-    if (player) {
-      player.isConnected = false;
-      this.logger.warn(`Player ${player.displayName} (Seat ${player.seat}) disconnected from room ${room.roomCode}`);
+    // Delete only mappings matching this exact disconnecting socket/room/seat
+    this.clearSocketMappingIfMatches(socketId, mapping.roomId, mapping.seat, userId);
 
-      // 30-second reconnection grace timer
-      if (player.disconnectTimer) {
-        clearTimeout(player.disconnectTimer);
-      }
+    if (!room || !player) {
+      return null;
+    }
 
-      player.disconnectTimer = setTimeout(() => {
+    // BE-24: If seat already rebound to a newer active socket, this disconnect is stale
+    if (player.socketId && player.socketId !== socketId) {
+      this.logger.debug(
+        `Ignoring stale disconnect for socket ${socketId}; Seat ${player.seat} in room ${room.roomCode} already rebound to ${player.socketId}`,
+      );
+      return null;
+    }
+
+    player.isConnected = false;
+    this.logger.warn(`Player ${player.displayName} (Seat ${player.seat}) disconnected from room ${room.roomCode}`);
+
+    // 30-second reconnection grace timer
+    if (player.disconnectTimer) {
+      clearTimeout(player.disconnectTimer);
+    }
+
+    player.disconnectTimer = setTimeout(() => {
+      if (
+        !player.isConnected &&
+        player.socketId === socketId &&
+        room.status !== 'FINISHED' &&
+        room.status !== 'CANCELLED'
+      ) {
         player.isBot = true;
         this.logger.warn(`Grace timer expired for Seat ${player.seat} in room ${room.roomCode}. Assigned to Bot.`);
         if (onGraceExpire) {
           onGraceExpire(room.roomId, player.seat);
         }
-      }, 30000);
-    }
+      }
+    }, 30000);
 
-    const userId = this.socketToUser.get(socketId);
-    if (userId) {
-      this.userToSocket.delete(userId);
-    }
-    this.socketToUser.delete(socketId);
-    this.socketToRoom.delete(socketId);
     return mapping;
   }
 
@@ -464,10 +507,9 @@ export class GameRoomService {
     if (seat === -1) return null;
 
     const player = room.players[seat]!;
-    // Clean old socket mapping if any
-    if (player.socketId) {
-      this.socketToRoom.delete(player.socketId);
-      this.socketToUser.delete(player.socketId);
+    // Clean old socket mapping ONLY if it still points to this room/seat/user
+    if (player.socketId && player.socketId !== newSocketId) {
+      this.clearSocketMappingIfMatches(player.socketId, room.roomId, seat, userId);
     }
 
     player.socketId = newSocketId;
@@ -482,6 +524,7 @@ export class GameRoomService {
     this.socketToRoom.set(newSocketId, { roomId: room.roomId, seat });
     this.userToSocket.set(userId, newSocketId);
     this.socketToUser.set(newSocketId, userId);
+    this.userToRoom.set(userId, room.roomId);
     this.logger.log(`Player ${player.displayName} reconnected to Seat ${seat} in room ${room.roomCode}`);
 
     return { room, seat };
@@ -500,15 +543,13 @@ export class GameRoomService {
       if (player?.disconnectTimer) {
         clearTimeout(player.disconnectTimer);
       }
-      if (player?.socketId) {
-        this.socketToRoom.delete(player.socketId);
-        this.socketToUser.delete(player.socketId);
-      }
+      this.clearSocketMappingIfMatches(player?.socketId, roomId, seatIndex, userId);
       room.players[seatIndex] = null;
     }
 
-    this.userToSocket.delete(userId);
-    this.userToRoom.delete(userId);
+    if (this.userToRoom.get(userId) === roomId) {
+      this.userToRoom.delete(userId);
+    }
 
     // Destroy room if no players remain or only bots remain in a WAITING lobby (BE-3)
     const remainingPlayers = room.players.filter((p) => p !== null);
@@ -537,12 +578,10 @@ export class GameRoomService {
           clearTimeout(p.disconnectTimer);
           p.disconnectTimer = undefined;
         }
-        if (p.socketId) {
-          this.socketToRoom.delete(p.socketId);
-          this.socketToUser.delete(p.socketId);
+        this.clearSocketMappingIfMatches(p.socketId, roomId, p.seat, p.userId);
+        if (this.userToRoom.get(p.userId) === roomId) {
+          this.userToRoom.delete(p.userId);
         }
-        this.userToSocket.delete(p.userId);
-        this.userToRoom.delete(p.userId);
       }
     }
 
@@ -578,12 +617,10 @@ export class GameRoomService {
       for (const p of room.players) {
         if (p) {
           if (p.disconnectTimer) clearTimeout(p.disconnectTimer);
-          if (p.socketId) {
-            this.socketToRoom.delete(p.socketId);
-            this.socketToUser.delete(p.socketId);
+          this.clearSocketMappingIfMatches(p.socketId, roomId, p.seat, p.userId);
+          if (this.userToRoom.get(p.userId) === roomId) {
+            this.userToRoom.delete(p.userId);
           }
-          this.userToSocket.delete(p.userId);
-          this.userToRoom.delete(p.userId);
         }
       }
       this.roomCodeToId.delete(room.roomCode);

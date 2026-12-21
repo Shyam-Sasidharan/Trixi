@@ -114,7 +114,15 @@ IO.Socket createTrixSocket(String baseUrl, String jwtToken) {
 }
 ```
 
-If a token is provided and is invalid or expired, the server emits `unauthorized` (`{ "code": "UNAUTHORIZED", "message": "Invalid or expired authentication token" }`) and immediately disconnects the socket (`client.disconnect(true)`). Tokenless connections receive a server-generated `guest-<uuid>` identity (query-supplied `userId` values are ignored).
+If a token is provided and is invalid or expired, the server emits `unauthorized` (`{ "code": "UNAUTHORIZED", "message": "Invalid or expired authentication token" }`) and immediately disconnects the socket (`client.disconnect(true)`).
+
+#### Secure Guest Session & Reconnect Resume
+Tokenless guest connections receive a server-generated `guest-<uuid>` identity plus a signed `guestToken` emitted on connect via `guest_session` (`{ "guestId": "...", "guestToken": "...", "displayName": "..." }`) and returned in `create_room` / `join_room` / `quick_play` / `reconnect_game` acknowledgments. Query-supplied `userId` values are ignored.
+
+To allow a disconnected guest to reclaim their seat cleanly:
+1. Store `guestToken` in memory / local session storage when received from `guest_session` or room acks.
+2. On reconnect, either pass `guestToken` in Socket.IO handshake auth (`setAuth({'guestToken': guestToken})`) **or** include `"guestToken"` inside the `reconnect_game` payload.
+3. Invalid or forged `guestToken` values are rejected with `UNAUTHORIZED`.
 
 ---
 
@@ -558,7 +566,7 @@ Restores a disconnected player to their active match seat, returning current gam
 ```json
 {
   "roomId": "room_39bfa811-12c8-477a-b5e1-883a992cb1f2",
-  "actionId": "c3d4e5f6-a7b8-9012-cdef-123456789012"
+  "guestToken": "<optional_signed_guestToken_for_guest_sessions>"
 }
 ```
 - **Acknowledgment Callback:**
@@ -1096,18 +1104,21 @@ Emitted when a turn timeout auto-plays/auto-passes, or when a player manually em
 {
   "roomId": "room_39bfa811-12c8-477a-b5e1-883a992cb1f2",
   "finalScores": { "0": 180, "1": 340, "2": -95, "3": 110 },
-  "winnerSeat": 1,
   "rankings": [
     { "seat": 1, "score": 340, "rank": 1 },
     { "seat": 0, "score": 180, "rank": 2 },
     { "seat": 3, "score": 110, "rank": 3 },
     { "seat": 2, "score": -95, "rank": 4 }
   ],
+  "teamScores": { "team1": 85, "team2": 450 },
+  "winnerSeats": [1, 3],
+  "isTie": false,
   "turnId": 128,
   "stateVersion": 256,
   "roomSequence": 418
 }
 ```
+*(In `TEAM` mode, `team1` is Seats `0 + 2` and `team2` is Seats `1 + 3`. On an exact team tie `team1 == team2` or solo tie, all tied seats appear in `winnerSeats` with `isTie: true` and share winning match persistence.)*
 
 ---
 

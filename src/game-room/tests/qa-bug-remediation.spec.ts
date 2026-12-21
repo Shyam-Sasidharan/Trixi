@@ -1,5 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { Test } from '@nestjs/testing';
+import request from 'supertest';
 import { JwtService } from '@nestjs/jwt';
+import { GameRoomModule } from '../game-room.module.js';
+import { RedisService } from '../../common/redis/redis.service.js';
 import { GameGateway } from '../game.gateway.js';
 import {
   GameRoomController,
@@ -522,5 +526,396 @@ describe('QA Bug Report Remediation Suite (BE-3..BE-23)', () => {
     expect(view.capturedSummaryBySeat[2].capturedQueens).toHaveLength(1);
     expect(view.capturedSummaryBySeat[2].hasKingOfHearts).toBe(true);
     expect((view.opponents[0] as any).cards).toBeUndefined();
+  });
+
+  it('BE-4 (Trix & Doubling), BE-5 (Prod JWT secret), BE-8 (15s selection timeout), BE-13 (timeout auto_passed), BE-19 (pass_trix retry)', async () => {
+    // 1. BE-4 Trix + Doubling ignore forged power
+    const s0 = createMockSocket('s0', 'u0', 'P0');
+    const s1 = createMockSocket('s1', 'u1', 'P1');
+    const s2 = createMockSocket('s2', 'u2', 'P2');
+    const s3 = createMockSocket('s3', 'u3', 'P3');
+    const r = gateway.handleCreateRoom(s0, { isPrivate: true });
+    gateway.handleJoinRoom(s1, { roomIdOrCode: r.roomId });
+    gateway.handleJoinRoom(s2, { roomIdOrCode: r.roomId });
+    gateway.handleJoinRoom(s3, { roomIdOrCode: r.roomId });
+
+    const room = roomService.getRoom(r.roomId)!;
+    const state = (room.engine as any).state;
+    state.currentPhase = 'DOUBLING_PHASE';
+    state.activeContracts = ['QUEENS'];
+    state.hands[1] = [makeCard('HEARTS', 'Q')];
+    const dblRes = gateway.handleDeclareDouble(s1, {
+      roomId: r.roomId,
+      card: { id: 'HEARTS_Q', suit: 'HEARTS', rank: 'Q', power: 999 },
+    });
+    expect(dblRes.success).toBe(true);
+    expect(state.doubledCards[0].power).toBe(RANK_POWERS['Q']);
+
+    // 2. BE-4 Trix play resolves server power
+    state.currentPhase = 'TRIX_PLAY';
+    state.activeContracts = ['TRIX'];
+    state.currentTurnSeat = 0;
+    state.hands[0] = [makeCard('SPADES', 'J'), makeCard('SPADES', '2')];
+    const trixPlay = gateway.handlePlayCard(s0, {
+      roomId: r.roomId,
+      card: { id: 'SPADES_J', suit: 'SPADES', rank: 'J', power: 1 },
+    });
+    expect(trixPlay.success).toBe(true);
+    expect(trixPlay.card?.power).toBe(RANK_POWERS['J']);
+
+    // 3. BE-13 timeout pass emits auto_passed (isAutoPass: true)
+    state.currentTurnSeat = 3;
+    state.hands[3] = [makeCard('CLUBS', '2')];
+    emittedEvents = [];
+    gateway.handleTurnTimeout(room, 3);
+    const autoPassEvt = emittedEvents.find((e) => e.event === 'auto_passed');
+    expect(autoPassEvt?.payload.isAutoPass).toBe(true);
+
+    // 4. BE-19 pass_trix rejected actionId never returns success on retry
+    state.currentTurnSeat = 2;
+    state.hands[2] = [makeCard('CLUBS', 'J')]; // has legal Jack -> pass forbidden
+    const badPass1 = gateway.handlePassTrix(s2, { roomId: r.roomId, actionId: 'bad-pass-1' });
+    expect(badPass1.success).toBe(false);
+    const badPass2 = gateway.handlePassTrix(s2, { roomId: r.roomId, actionId: 'bad-pass-1' });
+    expect(badPass2.success).toBe(false);
+
+    // 5. BE-5 rejects token verification in production when JWT_SECRET is missing
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevJwt = process.env.JWT_SECRET;
+    try {
+      process.env.NODE_ENV = 'production';
+      delete process.env.JWT_SECRET;
+      const prodSock: any = {
+        id: 'prod-1',
+        data: {},
+        emit: vi.fn(),
+        disconnect: vi.fn(),
+        handshake: { auth: { token: 'some.token.here' }, headers: {}, query: {} },
+      };
+      await gateway.handleConnection(prodSock);
+      expect(prodSock.emit).toHaveBeenCalledWith(
+        'unauthorized',
+        expect.objectContaining({ code: 'UNAUTHORIZED' }),
+      );
+      expect(prodSock.disconnect).toHaveBeenCalledWith(true);
+    } finally {
+      process.env.NODE_ENV = prevNodeEnv;
+      if (prevJwt !== undefined) process.env.JWT_SECRET = prevJwt;
+    }
+
+    // 6. BE-8 15s human selection timer auto-selects when idle
+    const r2 = gateway.handleCreateRoom(createMockSocket('h0', 'hu0', 'H0'), { isPrivate: true });
+    gateway.handleJoinRoom(createMockSocket('h1', 'hu1', 'H1'), { roomIdOrCode: r2.roomId });
+    gateway.handleJoinRoom(createMockSocket('h2', 'hu2', 'H2'), { roomIdOrCode: r2.roomId });
+    gateway.handleJoinRoom(createMockSocket('h3', 'hu3', 'H3'), { roomIdOrCode: r2.roomId });
+    const room2 = roomService.getRoom(r2.roomId)!;
+    expect(room2.engine!.getState().currentPhase).toBe('KINGDOM_SELECTION');
+    expect(room2.turnDeadlineTimestamp).toBeGreaterThan(Date.now());
+    vi.advanceTimersByTime(15500);
+    expect(room2.engine!.getState().currentPhase).not.toBe('KINGDOM_SELECTION');
+  });
+
+  it('BE-6 (HTTP E2E): Nest HTTP server serves /rooms/validate, /invite, and /.well-known routes cleanly', async () => {
+    vi.useRealTimers();
+    const moduleRef = await Test.createTestingModule({
+      imports: [GameRoomModule],
+    })
+      .overrideProvider(PrismaService)
+      .useValue({
+        matchHistory: { create: vi.fn().mockResolvedValue({ id: 'm-http' }) },
+        user: { findMany: vi.fn().mockResolvedValue([]), update: vi.fn().mockResolvedValue({}) },
+      })
+      .overrideProvider(RedisService)
+      .useValue({ getClient: vi.fn().mockReturnValue(null) })
+      .overrideProvider(JwtService)
+      .useValue(new JwtService({ secret: 'test-secret' }))
+      .compile();
+
+    const app = moduleRef.createNestApplication();
+    await app.init();
+
+    const httpRoomService = moduleRef.get(GameRoomService);
+    const created = httpRoomService.createRoom({ id: 'http-u0', displayName: 'HTTP Host' }, 'http-s0', {
+      name: 'HTTP Room',
+      isPrivate: true,
+    });
+
+    await request(app.getHttpServer())
+      .get(`/rooms/validate/${created.roomCode}`)
+      .expect(200)
+      .expect((res) => {
+        expect(res.body.exists).toBe(true);
+        expect(res.body.roomCode).toBe(created.roomCode);
+      });
+
+    await request(app.getHttpServer())
+      .get('/rooms/validate/UNKNOWN')
+      .expect(200)
+      .expect((res) => {
+        expect(res.body.exists).toBe(false);
+        expect(res.body.valid).toBe(false);
+      });
+
+    await request(app.getHttpServer())
+      .get(`/invite/${created.roomCode}`)
+      .expect(200)
+      .expect((res) => {
+        expect(res.body.exists).toBe(true);
+      });
+
+    await request(app.getHttpServer())
+      .get('/.well-known/assetlinks.json')
+      .expect(200)
+      .expect((res) => {
+        expect(Array.isArray(res.body)).toBe(true);
+      });
+
+    await request(app.getHttpServer())
+      .get('/.well-known/apple-app-site-association')
+      .expect(200)
+      .expect((res) => {
+        expect(res.body.applinks).toBeDefined();
+      });
+
+    moduleRef.get(RoomTimerService).stopAllTimers();
+    await app.close();
+  });
+
+  it('Guest Reconnect Resume (21 Dec Priority): original guest resumes seat via signed guestToken while unauthorized guest cannot hijack', async () => {
+    const guest1: any = {
+      id: 'g-sock-1',
+      data: {},
+      join: vi.fn(),
+      leave: vi.fn(),
+      emit: vi.fn(),
+      disconnect: vi.fn(),
+      handshake: { auth: {}, headers: {}, query: { displayName: 'GuestOne' } },
+    };
+
+    await gateway.handleConnection(guest1);
+    const guestSessionCall = guest1.emit.mock.calls.find((c: any[]) => c[0] === 'guest_session');
+    expect(guestSessionCall).toBeDefined();
+    const { guestId, guestToken } = guestSessionCall[1];
+    expect(guestId.startsWith('guest-')).toBe(true);
+    expect(typeof guestToken).toBe('string');
+
+    const createRes = gateway.handleCreateRoom(guest1, { isPrivate: true });
+    expect((createRes as any).guestToken).toBe(guestToken);
+    gateway.handleJoinRoom(createMockSocket('p1', 'u1', 'P1'), { roomIdOrCode: createRes.roomId });
+    gateway.handleJoinRoom(createMockSocket('p2', 'u2', 'P2'), { roomIdOrCode: createRes.roomId });
+    gateway.handleJoinRoom(createMockSocket('p3', 'u3', 'P3'), { roomIdOrCode: createRes.roomId });
+
+    // Original guest socket drops
+    gateway.handleDisconnect(guest1);
+
+    // 1. Unauthorized tokenless attacker spoofing guestId in query CANNOT hijack seat
+    const attacker: any = {
+      id: 'g-sock-attacker',
+      data: {},
+      join: vi.fn(),
+      leave: vi.fn(),
+      emit: vi.fn(),
+      disconnect: vi.fn(),
+      handshake: { auth: {}, headers: {}, query: { userId: guestId } },
+    };
+    await gateway.handleConnection(attacker);
+    const attackerRecon = gateway.handleReconnectGame(attacker, { roomId: createRes.roomId });
+    expect(attackerRecon.success).toBe(false);
+
+    // 2. Attacker passing tampered guestToken CANNOT hijack seat
+    const forgedRes = gateway.handleReconnectGame(attacker, {
+      roomId: createRes.roomId,
+      guestToken: `${guestToken}tampered`,
+    });
+    expect(forgedRes.success).toBe(false);
+    expect((forgedRes as any).code).toBe('UNAUTHORIZED');
+
+    // 3. Original guest reconnects via handshake auth.guestToken and reclaims Seat 0
+    const guest1Reconn: any = {
+      id: 'g-sock-2',
+      data: {},
+      join: vi.fn(),
+      leave: vi.fn(),
+      emit: vi.fn(),
+      disconnect: vi.fn(),
+      handshake: { auth: { guestToken }, headers: {}, query: {} },
+    };
+    await gateway.handleConnection(guest1Reconn);
+    expect(guest1Reconn.data.userId).toBe(guestId);
+
+    const reconOk = gateway.handleReconnectGame(guest1Reconn, { roomId: createRes.roomId });
+    expect(reconOk.success).toBe(true);
+    expect(reconOk.restored).toBe(true);
+    expect(reconOk.seat).toBe(0);
+
+    // 4. Guest reconnect passing guestToken directly inside reconnect_game payload also works
+    gateway.handleDisconnect(guest1Reconn);
+    const freshSock: any = {
+      id: 'g-sock-3',
+      data: {},
+      join: vi.fn(),
+      leave: vi.fn(),
+      emit: vi.fn(),
+      disconnect: vi.fn(),
+      handshake: { auth: {}, headers: {}, query: {} },
+    };
+    await gateway.handleConnection(freshSock);
+    const reconViaPayload = gateway.handleReconnectGame(freshSock, {
+      roomId: createRes.roomId,
+      guestToken,
+    });
+    expect(reconViaPayload.success).toBe(true);
+    expect(reconViaPayload.seat).toBe(0);
+  });
+
+  it('BE-24: stale socket disconnect and old-room cleanup never revoke an active reconnected socketToRoom mapping', () => {
+    const s0Old = createMockSocket('sock-old', 'u0', 'P0');
+    const s1 = createMockSocket('sock-1', 'u1', 'P1');
+    const s2 = createMockSocket('sock-2', 'u2', 'P2');
+    const s3 = createMockSocket('sock-3', 'u3', 'P3');
+
+    const r = gateway.handleCreateRoom(s0Old, { isPrivate: true });
+    gateway.handleJoinRoom(s1, { roomIdOrCode: r.roomId });
+    gateway.handleJoinRoom(s2, { roomIdOrCode: r.roomId });
+    gateway.handleJoinRoom(s3, { roomIdOrCode: r.roomId });
+
+    const room = roomService.getRoom(r.roomId)!;
+    const state = (room.engine as any).state;
+    state.currentPhase = 'TRICK_PLAY';
+    state.activeContracts = ['HANDS'];
+    state.currentTurnSeat = 0;
+    state.hands[0] = [makeCard('HEARTS', '5'), makeCard('HEARTS', '6')];
+
+    // Concurrent reconnect: new socket S0New binds Seat 0 BEFORE S0Old's disconnect event arrives
+    const s0New = createMockSocket('sock-new', 'u0', 'P0');
+    const reconRes = gateway.handleReconnectGame(s0New, { roomId: r.roomId });
+    expect(reconRes.success).toBe(true);
+
+    // Delayed disconnect fires for stale S0Old
+    gateway.handleDisconnect(s0Old);
+
+    // S0New must remain connected, NOT be flipped to bot after 30s, and retain play_card authorization
+    expect(room.players[0]!.isConnected).toBe(true);
+    expect(room.players[0]!.socketId).toBe('sock-new');
+    expect(roomService.findRoomBySocketId('sock-new')?.seat).toBe(0);
+
+    vi.advanceTimersByTime(31000);
+    expect(room.players[0]!.isBot).toBe(false);
+
+    const playRes = gateway.handlePlayCard(s0New, {
+      roomId: r.roomId,
+      card: state.hands[0][0],
+    });
+    expect(playRes.success).toBe(true);
+  });
+
+  it('BE-17 Team Ties: exact team tie sets isTie=true, winnerSeats=[0,1,2,3], and awards shared wins in saveMatchHistory', async () => {
+    const u0 = '11111111-1111-4111-8111-111111111111';
+    const u1 = '22222222-2222-4222-8222-222222222222';
+    const u2 = '33333333-3333-4333-8333-333333333333';
+    const u3 = '44444444-4444-4444-8444-444444444444';
+
+    const mockPrismaTie: any = {
+      matchHistory: { create: vi.fn().mockResolvedValue({ id: 'tie-match' }) },
+      user: {
+        findMany: vi.fn().mockResolvedValue([{ id: u0 }, { id: u1 }, { id: u2 }, { id: u3 }]),
+        update: vi.fn().mockResolvedValue({}),
+      },
+    };
+    const tieRoomService = new GameRoomService(mockPrismaTie);
+    const tieGateway = new GameGateway(tieRoomService, timerService, jwtService);
+    const tieEvents: Array<{ event: string; payload: any }> = [];
+    tieGateway.server = {
+      to: vi.fn().mockReturnValue({
+        emit: vi.fn().mockImplementation((event: string, payload: any) => {
+          tieEvents.push({ event, payload });
+        }),
+      }),
+      emit: vi.fn(),
+    } as any;
+
+    const r = tieGateway.handleCreateRoom(createMockSocket('t0', u0, 'P0'), {
+      gameMode: 'TEAM',
+      isPrivate: true,
+    });
+    tieGateway.handleJoinRoom(createMockSocket('t1', u1, 'P1'), { roomIdOrCode: r.roomId });
+    tieGateway.handleJoinRoom(createMockSocket('t2', u2, 'P2'), { roomIdOrCode: r.roomId });
+    tieGateway.handleJoinRoom(createMockSocket('t3', u3, 'P3'), { roomIdOrCode: r.roomId });
+
+    const room = tieRoomService.getRoom(r.roomId)!;
+    const state = (room.engine as any).state;
+    // Team 1 (0+2 = 150 - 50 = 100) === Team 2 (1+3 = 120 - 20 = 100)
+    state.scores = { 0: 150, 1: 120, 2: -50, 3: -20 };
+    state.currentPhase = 'GAME_OVER';
+
+    (tieGateway as any).handleContractEnd(room, { 0: 0, 1: 0, 2: 0, 3: 0 });
+    await vi.waitFor(() => {
+      expect(mockPrismaTie.matchHistory.create).toHaveBeenCalledTimes(1);
+    });
+
+    const gameOverEvt = tieEvents.find((e) => e.event === 'game_over');
+    expect(gameOverEvt?.payload.teamScores).toEqual({ team1: 100, team2: 100 });
+    expect(gameOverEvt?.payload.isTie).toBe(true);
+    expect(gameOverEvt?.payload.winnerSeats).toEqual([0, 1, 2, 3]);
+
+    const participants = mockPrismaTie.matchHistory.create.mock.calls[0][0].data.participants.create;
+    expect(participants).toHaveLength(4);
+    expect(participants.every((p: any) => p.isWinner === true)).toBe(true);
+  });
+
+  it('BE-18 & BE-22 Controlled Live Sweep: Free Mercy DIAMONDS alone and CRAZY_COMPLEX sweep via Gateway reset owner turn seat cleanly', () => {
+    const diamondRanks: Card['rank'][] = ['2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K', 'A'];
+    const build13Tricks = (): CollectedTrick[] =>
+      diamondRanks.map((rank, i) => ({
+        seat: 2,
+        trick: {
+          leadSuit: 'DIAMONDS',
+          cards: [
+            { seat: 2, card: makeCard('DIAMONDS', rank) },
+            { seat: 1, card: makeCard('CLUBS', diamondRanks[i] === 'Q' ? '2' : diamondRanks[i]) },
+            { seat: 0, card: makeCard('SPADES', '2') },
+            { seat: 3, card: makeCard('HEARTS', '2') },
+          ],
+        },
+      }));
+
+    // Controlled Gateway sweep in CRAZY_COMPLEX (all 4 negatives cancelled & contract remains unconsumed)
+    const s0 = createMockSocket('sw0', 'su0', 'S0');
+    const s1 = createMockSocket('sw1', 'su1', 'S1');
+    const s2 = createMockSocket('sw2', 'su2', 'S2');
+    const s3 = createMockSocket('sw3', 'su3', 'S3');
+    const r = gateway.handleCreateRoom(s0, { kingdomType: 'CRAZY_COMPLEX', isPrivate: true });
+    gateway.handleJoinRoom(s1, { roomIdOrCode: r.roomId });
+    gateway.handleJoinRoom(s2, { roomIdOrCode: r.roomId });
+    gateway.handleJoinRoom(s3, { roomIdOrCode: r.roomId });
+
+    const room = roomService.getRoom(r.roomId)!;
+    const state = (room.engine as any).state;
+    const ownerSeat = room.engine!.getActiveKingdom().ownerSeat;
+    const tricks = build13Tricks();
+
+    state.activeContracts = ['QUEENS', 'KING_OF_HEARTS', 'DIAMONDS', 'HANDS'];
+    state.currentPhase = 'TRICK_PLAY';
+    state.trickHistory = tricks.slice(0, 12);
+    state.scores = { 0: 100, 1: 0, 2: 0, 3: 0 };
+    state.currentTurnSeat = 3;
+    state.currentTrick = { leadSuit: 'DIAMONDS', cards: tricks[12].trick.cards.slice(0, 3) };
+    state.hands[3] = [tricks[12].trick.cards[3].card];
+
+    emittedEvents = [];
+    const lastPlay = gateway.handlePlayCard(s3, {
+      roomId: r.roomId,
+      card: tricks[12].trick.cards[3].card,
+    });
+    expect(lastPlay.success).toBe(true);
+
+    // After 1500ms trick evaluation display delay, sweep rolls back all scores, leaves contracts unconsumed, and resets turnSeat to ownerSeat
+    vi.advanceTimersByTime(1550);
+    expect(state.scores[0]).toBe(100);
+    expect(state.scores[2]).toBe(0);
+    expect(room.engine!.getActiveKingdom().consumedContracts).toEqual([]);
+    expect(state.currentPhase).toBe('KINGDOM_SELECTION');
+    expect(state.currentTurnSeat).toBe(ownerSeat);
+    expect(emittedEvents.some((e) => e.event === 'contract_ended')).toBe(true);
   });
 });
